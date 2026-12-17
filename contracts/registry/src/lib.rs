@@ -732,6 +732,18 @@ impl RegistryContract {
         if !is_authorized_contract(&source_contract, &refs) {
             return Err(RegistryError::UnauthorizedContract);
         }
+
+        // Issue #1524: reject invalid provenance inputs before touching storage.
+        // quantity must be positive; a zero or negative value does not represent
+        // harvested produce and must not be stored or emitted.
+        if quantity <= 0 {
+            return Err(RegistryError::InvalidBatchInput);
+        }
+        // crop must not be an empty string.
+        if crop.len() == 0 {
+            return Err(RegistryError::InvalidBatchInput);
+        }
+
         let campaign: CampaignRecord = env
             .storage()
             .persistent()
