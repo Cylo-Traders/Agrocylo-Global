@@ -1,6 +1,13 @@
 import type { Job } from 'bullmq';
 import logger from '../../config/logger.js';
-import type { SendEmailJobData, SendPushJobData, SendWebSocketJobData } from '../job-types.js';
+import { NotificationEventType } from '../../enums/notificationEventType.js';
+import type {
+  PersistNotificationJobData,
+  RetryEscrowNotificationJobData,
+  SendEmailJobData,
+  SendPushJobData,
+  SendWebSocketJobData,
+} from '../job-types.js';
 import { publishWsEvent } from '../../services/wsEventBus.js';
 import { NotificationService } from '../../services/notificationService.js';
 
@@ -49,6 +56,12 @@ async function handleSendPush(job: Job<SendPushJobData>): Promise<void> {
   }
 
   try {
+    await NotificationService.notify({
+      walletAddress,
+      type: 'ORDER_CREATED' as never,
+      orderId: (data?.orderId as string | undefined) ?? 'unknown',
+    });
+
     await publishWsEvent({
       event: 'notification:push',
       data: {
@@ -63,12 +76,6 @@ async function handleSendPush(job: Job<SendPushJobData>): Promise<void> {
     logger.info('Push notification published for API WebSocket delivery', {
       jobId: job.id,
       walletAddress,
-    });
-
-    await NotificationService.notify({
-      walletAddress,
-      type: 'ORDER_CREATED' as never,
-      orderId: (data?.orderId as string | undefined) ?? 'unknown',
     });
   } catch (error) {
     logger.error('Failed to send push notification', error, {
@@ -113,6 +120,46 @@ async function handleSendWebSocket(job: Job<SendWebSocketJobData>): Promise<void
   }
 }
 
+async function handlePersistNotification(job: Job<PersistNotificationJobData>): Promise<void> {
+  const { walletAddress, type, orderId, amount, token, condition, severity, sourceEventId } =
+    job.data;
+  if (!walletAddress || !type) {
+    logger.warn('Persist notification job missing required fields', {
+      jobId: job.id,
+      hasWallet: !!walletAddress,
+      hasType: !!type,
+    });
+    return;
+  }
+
+  await NotificationService.notify({
+    walletAddress,
+    type: type as NotificationEventType,
+    orderId,
+    amount,
+    token,
+    condition,
+    severity,
+    sourceEventId,
+  });
+}
+
+async function handleRetryEscrowNotification(
+  job: Job<RetryEscrowNotificationJobData>
+): Promise<void> {
+  const { action, orderId } = job.data;
+  if (!action || !orderId) {
+    logger.warn('Retry escrow notification job missing required fields', {
+      jobId: job.id,
+      hasAction: !!action,
+      hasOrderId: !!orderId,
+    });
+    return;
+  }
+
+  await NotificationService.notifyFromEscrowEvent(job.data);
+}
+
 export async function processNotifications(job: Job): Promise<void> {
   try {
     logger.info('Notification job started', {
@@ -131,15 +178,25 @@ export async function processNotifications(job: Job): Promise<void> {
       case 'send-websocket':
         await handleSendWebSocket(job);
         break;
+      case 'persist-notification':
+        await handlePersistNotification(job);
+        break;
+      case 'retry-escrow-notification':
+        await handleRetryEscrowNotification(job);
+        break;
       default:
         // Fail loudly so unsupported jobs are not silently marked complete.
         throw new Error(`Unknown notification job name: ${job.name}`);
     }
   } catch (error) {
+    const maxAttempts = job.opts?.attempts ?? 1;
+    const attemptNumber = (job.attemptsMade ?? 0) + 1;
     logger.error('Notification job failed', error, {
       jobId: job.id,
       name: job.name,
       attempt: job.attemptsMade,
+      maxAttempts,
+      permanentFailure: maxAttempts > 1 && attemptNumber >= maxAttempts,
     });
     throw error;
   }

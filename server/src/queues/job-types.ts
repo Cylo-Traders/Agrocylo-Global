@@ -45,3 +45,26 @@ export interface SendWebSocketJobData {
   data: unknown;
   wallets?: string[];
 }
+
+export interface PersistNotificationJobData {
+  walletAddress: string;
+  type: string;
+  orderId?: string;
+  amount?: string;
+  token?: string;
+  milestone?: number;
+  winner?: string;
+  condition?: string;
+  severity?: string;
+  sourceEventId?: string;
+}
+
+export interface RetryEscrowNotificationJobData {
+  action: string;
+  orderId: string;
+  amount?: string;
+  token?: string;
+  farmerAddress?: string;
+  buyerAddress?: string;
+  sourceEventId?: string;
+}

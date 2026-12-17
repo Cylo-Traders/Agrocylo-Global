@@ -78,6 +78,7 @@ vi.mock('../services/graphqlGatewayService.js', () => ({
 vi.mock('../services/groupOrderService.js', () => ({
   createOrJoinGroupOrder: vi.fn(),
   getGroupOrderById: vi.fn(),
+  reconcileGroupOrderBatch: vi.fn(),
 }));
 
 import * as productService from '../services/productService.js';

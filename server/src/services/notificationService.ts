@@ -27,7 +27,7 @@ export interface ListNotificationsResult {
   total: number;
 }
 
-type NotificationPayload = {
+export type NotificationPayload = {
   walletAddress: string;
   type: NotificationEventType;
   orderId?: string;
@@ -35,15 +35,17 @@ type NotificationPayload = {
   token?: string;
   condition?: string;
   severity?: string;
+  sourceEventId?: string;
 };
 
-type EscrowEventPayload = {
+export type EscrowEventPayload = {
   action: string;
   buyerAddress?: string;
   farmerAddress?: string;
   orderId: string;
   amount?: string;
   token?: string;
+  sourceEventId?: string;
 };
 
 type MappedNotification = {
@@ -212,6 +214,26 @@ export class NotificationService {
         severity: payload.severity,
       });
 
+      if (typeof prisma.notification?.findFirst === 'function') {
+        const existing = await prisma.notification.findFirst({
+          where: {
+            walletAddress: payload.walletAddress,
+            type: payload.type,
+            orderId: payload.orderId ?? null,
+            message,
+          },
+        });
+        if (existing) {
+          logger.debug('Skipping duplicate notification persistence', {
+            walletAddress: payload.walletAddress,
+            type: payload.type,
+            orderId: payload.orderId ?? null,
+            sourceEventId: payload.sourceEventId,
+          });
+          return;
+        }
+      }
+
       const record = await prisma.notification.create({
         data: {
           walletAddress: payload.walletAddress,
@@ -229,7 +251,14 @@ export class NotificationService {
         orderId: payload.orderId ?? null,
       });
     } catch (error) {
-      logger.error('Failed to create notification', error);
+      logger.error('Failed to create notification', {
+        error: error instanceof Error ? error.message : String(error),
+        walletAddress: payload.walletAddress,
+        type: payload.type,
+        orderId: payload.orderId ?? null,
+        sourceEventId: payload.sourceEventId,
+      });
+      throw error;
     }
   }
 
@@ -237,7 +266,7 @@ export class NotificationService {
     const mapper = actionToNotifications[payload.action];
     if (!mapper) return;
 
-    await Promise.all(
+    const results = await Promise.allSettled(
       mapper(payload).map((n) =>
         NotificationService.notify({
           walletAddress: n.walletAddress,
@@ -245,9 +274,14 @@ export class NotificationService {
           orderId: payload.orderId,
           amount: payload.amount,
           token: payload.token,
+          sourceEventId: payload.sourceEventId,
         })
       )
     );
+    const rejected = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (rejected) {
+      throw rejected.reason;
+    }
   }
 
   /**

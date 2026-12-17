@@ -88,7 +88,7 @@ export function DemandVolume({ data }: DemandVolumeProps) {
 
         <div className="space-y-3">
           <p className="text-muted-foreground text-xs font-medium uppercase tracking-wide">
-            Breakdown by Category
+            Breakdown by Category ({data.unit})
           </p>
           {entries.length === 0 ? (
             <p className="text-muted-foreground text-sm">No category data.</p>
@@ -129,6 +129,20 @@ export function DemandVolume({ data }: DemandVolumeProps) {
             </div>
           )}
         </div>
+        {data.totals_by_unit && data.totals_by_unit.length > 1 && (
+          <div className="space-y-2 border-t pt-3">
+            <p className="text-muted-foreground text-xs font-medium uppercase tracking-wide">
+              Volume by Unit
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {data.totals_by_unit.map((bucket) => (
+                <Badge key={bucket.unit} variant="outline" className="text-xs">
+                  {Number(bucket.total_volume).toLocaleString()} {bucket.unit}
+                </Badge>
+              ))}
+            </div>
+          </div>
+        )}
       </CardContent>
     </Card>
   );
