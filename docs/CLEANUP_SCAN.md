@@ -1,106 +1,44 @@
-# Cleanup and security scan — 2026-10-26
+# Cleanup and security scan — 2026-12-17 (refresh of 2026-10-26)
 
-Reviewed repository commit `25d942522b76e4252752249142326a757d3d78d6`
-with the existing working changes preserved. This records a maintenance scan,
-not a security certification or mainnet approval.
+Reviewed repository commit `b7c7ebd0` (working tree included during scan). This refresh updates the 2026-10-26 snapshot; it is not a security certification or mainnet approval.
 
-## Removed
+## Scope / method
 
-- 9.724 GiB of regenerable output: Rust `target`, both clients' `.next`
-  directories, server `dist` output, TypeScript build metadata, Soroban test
-  snapshots, and snapshot-only directories left at the old contract locations.
-  These directories contained no tracked files. Installed dependencies, local
-  environment files, database data, and Git history were retained.
-- 51 frontend modules unreachable from the checked application entrypoints and
-  tests, including unused UI variants, hooks, barrel exports, and an empty theme
-  placeholder. The analysis included static imports/re-exports, literal dynamic
-  imports, aliases, Next.js entrypoints, instrumentation, and configuration.
-- Four unused backend files: the production server's unused `tsconfig.build.json`,
-  rate-limit-store implementation and Prisma mock helper, and the marketplace
-  server's unused Stellar explorer utility. Active rate limiting remains in use.
-- The unlinked `/escrow` sandbox page, which prepared transactions for a fixed
-  sample farmer wallet. This removes an unnecessary live demo payment entrypoint;
-  the address was a shared test fixture, not evidence of a malicious recipient.
-- 17 unused direct dependency declarations. Removed 12 obsolete entries from
-  the frontend workspace lockfile and nine from the marketplace server lockfile.
-  Some removed direct dependencies remain transitively required elsewhere.
-- Executable permission bits on seven TypeScript source/test files.
+- Re-read the 2026-10-26 report and validated its claims against current tree.
+- Checked for leftover generated output directories (`target/`, `.next/`, `dist/`, `*.tsbuildinfo`, Soroban test snapshot dirs) — none found in working tree.
+- Checked tracked executable source/test files — none found (`git ls-files -s` shows mode 100644 for tracked source/test files).
+- Ran `npm audit --omit=dev --json` (root workspace) for current dependency-advisory counts.
+- Ran `scripts/check-prisma-versions.js` (passes).
+- Confirmed previously removed stale files remain absent (`server/tsconfig.build.json`, `server/src/middleware/rateLimitStore.ts`, `server/src/__mocks__/prisma.ts`, `agro-production/client/src/app/escrow/page.tsx`, `server/src/utils/explorer.ts`).
 
-The 56 removed tracked source/config files totaled approximately 170 KiB. The active
-images, local fonts, contract crates, migrations, tests, shared instrumentation,
-and independent backend lockfiles were retained.
+## 2026-10-26 findings status
 
-The root `.dockerignore` now also excludes nested dependency directories,
-generated output, test snapshots, caches, build metadata, logs, and local
-environment files from repository-root Docker build contexts.
+| 2026-10-26 finding | Status | Notes / next step |
+| --- | --- | --- |
+| Generated build/test output removed (9.7 GiB) | Resolved (still clean) | No regenerable output directories present in current tree. |
+| 51 unreachable frontend modules removed | Resolved | Files remain removed; no reintroduction detected by this scan. |
+| 4 unused backend files removed | Resolved | Files remain absent. |
+| Unlinked `/escrow` sandbox page removed | Resolved | `agro-production/client/src/app/escrow/page.tsx` remains absent. |
+| 17 unused direct deps / lockfile cleanup | Resolved | Lockfiles remain normalized; no reinstall performed. |
+| Executable bits removed from 7 TS source/test files | Resolved | No tracked executable source/test files found. |
+| Root `.dockerignore` excludes generated/local artifacts | Resolved | `.dockerignore` still contains these exclusions. |
+| Next.js/Sentry/frontend advisories | Still open (superseded counts) | Current root `npm audit --omit=dev`: 1 critical, 12 high, 12 moderate, 3 low (28 total). Owner: frontend/platform maintainers; handle via normal dependency-upgrade PRs per `docs/DEPENDENCY_UPGRADE_POLICY.md`. Not duplicated as a new issue here. |
+| Backend `proxy-addr` / upload / image-processing / Prisma tooling / test tooling advisories | Still open (superseded counts) | Included in current audit totals above; requires compatibility-reviewed upgrades. |
+| Wallet kit transitive dependency advisories | Still open | Track with dependency-upgrade work; avoid forced downgrades without compatibility review. |
+| `crypto-bigint 0.5.5` (RUSTSEC-2026-0387, patched `>=0.7.6`) | Still open / needs compatibility review | Transitive via Soroban SDK graph; do not bump blindly. Owner: contracts/platform. |
+| Unmaintained Rust crate warnings | Still open (low) | Review during Soroban SDK/toolchain upgrades. |
+| Marketplace server / production server lockfile advisory counts from 2026-10-26 | Historical snapshot | Counts changed since 2026-10-26; current scan recorded root workspace audit only. Re-run per-lockfile audits before release decisions. |
+| Production-server TypeScript checking blocked by missing generated Prisma exports / existing errors | Historical / verify before release | Not re-proven in this doc refresh; treat as release gate, not resolved. |
+| `check-shared-versions --verify-lockfile` reported missing hoisted `eslint-config-next` entries | Historical | Re-run `npm run check:versions -- --verify-lockfile` in release CI before relying on this status. |
 
-## Security observations
+## Current validation notes (this refresh)
 
-The first-party static scan found no obvious malicious payload. Checks covered
-package lifecycle hooks, executable/binary file types, resolved dependency hosts,
-encoded execution and exfiltration patterns, workflow/script commands,
-credential patterns, and hard-coded Stellar address occurrences. The credential
-pattern match was a deliberate observability-redaction test fixture. Installer
-commands matched in documentation were expected setup instructions.
+- `scripts/check-prisma-versions.js`: pass.
+- `npm audit --omit=dev --json` (root workspace): 1 critical, 12 high, 12 moderate, 3 low (28 vulnerabilities; package-count semantics apply as in 2026-10-26).
+- No source/config files were deleted in this refresh; this was a documentation/status refresh only.
 
-This does not prove that every dependency or historical commit is malware-free.
-No antivirus signature scan, runtime sandbox analysis, or independent audit of
-every installed dependency was performed.
+## Remaining actionable next steps
 
-### Outstanding dependency advisories
-
-Registry/RustSec checks identified the following **after cleanup**:
-
-| Lockfile | Critical | High | Moderate | Low | Affected package entries |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Root npm workspace | 2 | 15 | 9 | 3 | 29 |
-| Marketplace server | 1 | 12 | 4 | 0 | 17 |
-| Production server | 1 | 10 | 3 | 0 | 14 |
-
-These are npm audit package counts, not counts of independently exploitable
-vulnerabilities; advisory propagation can count multiple packages in one chain.
-The production server lockfile did not change during cleanup.
-
-Required follow-up includes the Next.js/Sentry frontend advisories, backend
-`proxy-addr` and upload/image-processing dependencies, Prisma tooling, test
-tooling, and the wallet kit's transitive dependencies. Examples from the scan:
-
-- [Next.js image optimization advisory](https://github.com/advisories/GHSA-2464-fhr4-w9xw)
-- [Sentry tunnel route advisory](https://github.com/advisories/GHSA-mchm-gjx6-7h55)
-- [proxy-addr advisory](https://github.com/advisories/GHSA-jqcg-44mw-7w3h)
-
-RustSec also reported
-[RUSTSEC-2026-0387](https://rustsec.org/advisories/RUSTSEC-2026-0387.html)
-for transitive `crypto-bigint 0.5.5`; its reported patched range is `>=0.7.6`.
-Applicability depends on the cryptographic operation and execution environment.
-The Soroban SDK dependency graph needs compatibility review before changing this
-cryptographic dependency. Unmaintained-crate warnings were also reported.
-
-No framework/SDK upgrades, forced dependency downgrades, or contract changes are
-included in this cleanup. Existing live-deployment security blockers continue to
-require remediation and independent review.
-
-## Validation
-
-- Marketplace client TypeScript check: passes before and after cleanup.
-- Production client TypeScript check: identical diagnostics before and after
-  cleanup, including existing test-type errors and the missing `setAccessToken`
-  reference. No new diagnostics were introduced by these removals.
-- Changed frontend and marketplace-server lockfiles: `npm ci --dry-run
-  --ignore-scripts --offline` succeeds.
-- Repository script tests outside the restricted sandbox: 55 passed, one failed.
-  The unchanged toolchain guard accepts npm 11 while its existing test expects
-  rejection. The remaining tests pass.
-- Prisma version policy: passes for both servers.
-- Markdown relative-link check: passes; no links to the deleted files were found.
-- Optional shared-version lockfile verification still reports missing hoisted
-  `eslint-config-next` entries. The original and current lockfiles both locate
-  that package under the individual client workspaces; this was not introduced
-  by cleanup.
-- Production-server TypeScript checking remains blocked by missing generated
-  Prisma exports and existing CORS/type errors. Its build is not claimed green.
-
-Existing staged changes were verified unchanged. No dependencies were installed
-or lifecycle scripts run by the uninstall/audit/dry-run operations. Build output
-is regenerated by build/development commands; a running development server has
-already recreated a small `client/.next` directory.
+- Plan dependency upgrades for Next.js/Sentry and audit-reported packages in lockstep per `docs/DEPENDENCY_UPGRADE_POLICY.md`; prioritize critical/high reachable in production paths.
+- Re-run per-package lockfile audits (`server`, `agro-production/server`) and CI type/lint/build gates on the release candidate.
+- Review Soroban SDK transitive crypto dependencies before mainnet-facing release; track RUSTSEC applicability separately from npm audit noise.

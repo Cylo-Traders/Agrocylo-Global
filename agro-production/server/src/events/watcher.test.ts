@@ -101,6 +101,8 @@ import { EventPersister } from './persister.js';
 import logger from '../config/logger.js';
 import { EVENT_SCHEMA_VERSION } from './schema.js';
 
+import { getEventMetrics } from './metrics.js';
+
 describe('startProductionWatcher', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -634,6 +636,7 @@ describe('startProductionWatcher', () => {
 
       mockGetEvents.mockResolvedValueOnce({ events: [] });
       mockTransactionDeleteMany.mockResolvedValueOnce({ count: 5 });
+      const before = getEventMetrics();
 
       await startProductionWatcher();
       await vi.advanceTimersByTimeAsync(5_000);
@@ -653,6 +656,38 @@ describe('startProductionWatcher', () => {
         expect.objectContaining({
           where: { ledger: { gte: 400 } },
         }),
+      );
+      const after = getEventMetrics();
+      expect(after.reorg_rollbacks).toBe(before.reorg_rollbacks + 1);
+      expect(after.reorg_reverted_transactions).toBe(
+        before.reorg_reverted_transactions + 5,
+      );
+    });
+
+    it('does not increment reorg metric when rollback fails', async () => {
+      mockEventCursorFindUnique.mockResolvedValueOnce({
+        contractId: 'CTEST',
+        ledger: 400,
+        eventIndex: 0,
+        ledgerHash: 'original_hash_400',
+      });
+      mockGetLatestLedger.mockResolvedValue({ sequence: 410 });
+      mockGetLedger.mockResolvedValueOnce({ hash: 'NEW_hash_400' });
+      mockGetEvents.mockResolvedValueOnce({ events: [] });
+      mockTransactionDeleteMany.mockRejectedValueOnce(new Error('db down'));
+      const before = getEventMetrics();
+
+      await startProductionWatcher();
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      const after = getEventMetrics();
+      expect(after.reorg_rollbacks).toBe(before.reorg_rollbacks);
+      expect(after.reorg_reverted_transactions).toBe(
+        before.reorg_reverted_transactions,
+      );
+      expect(logger.error).toHaveBeenCalledWith(
+        'Failed to handle reorg',
+        expect.objectContaining({ forkPointLedger: 400 }),
       );
     });
 

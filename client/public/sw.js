@@ -107,13 +107,27 @@ self.addEventListener("fetch", (event) => {
   }
 });
 
+function parsePushPayload(event) {
+  if (!event.data) return null;
+  try {
+    const data = event.data.json();
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
 self.addEventListener("push", (event) => {
-  const data = event.data ? event.data.json() : {};
-  const title = data.title || "Cylo Global";
+  const data = parsePushPayload(event) || {};
+  const title = typeof data.title === "string" && data.title.trim() ? data.title : "Cylo Global";
   const options = {
-    body: data.body || "You have a new notification.",
-    icon: "/icon-192x192.svg",
-    badge: "/favicon.svg",
+    body:
+      typeof data.body === "string" && data.body.trim()
+        ? data.body
+        : "You have a new notification.",
+    icon: typeof data.icon === "string" && data.icon.trim() ? data.icon : "/icon-192x192.svg",
+    badge: typeof data.badge === "string" && data.badge.trim() ? data.badge : "/favicon.svg",
     data: normalizeNotificationTarget(data.url),
   };
 
