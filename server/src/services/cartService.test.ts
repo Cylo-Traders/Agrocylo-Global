@@ -147,11 +147,13 @@ describe('cartService concurrency (issue #959)', () => {
   it('converges on the winning cart when two requests race creation (P2002)', async () => {
     const tx = {
       cart: {
-        // First call sees no active cart (both racers), the retry then finds the winner.
-        findFirst: vi.fn(async ({ where }: any) =>
-          where.status === 'active' && tx.cart.create.mock.calls.length > 0
-            ? { id: 'winner-cart', status: 'active' }
-            : null
+        // First call sees no active cart (both racers); retry finds winner & verifies ownership.
+        findFirst: vi.fn(
+          async ({ where }: { where: { id?: string; status?: string } }) =>
+            tx.cart.create.mock.calls.length > 0 &&
+            (where.status === 'active' || where.id === 'winner-cart')
+              ? { id: 'winner-cart', status: 'active' }
+              : null
         ),
         create: vi.fn().mockRejectedValue(Object.assign(new Error('unique'), { code: 'P2002' })),
       },
@@ -165,6 +167,9 @@ describe('cartService concurrency (issue #959)', () => {
       addItem('BUYER_WALLET', { product_id: 'product-1', quantity: '1' })
     ).rejects.toThrow('Product not found');
     expect(tx.cart.create).toHaveBeenCalledTimes(1);
+    expect(tx.cart.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 'winner-cart', buyerWallet: 'BUYER_WALLET' } })
+    );
   });
 
   it('checkout returns 409 when another request already checked the cart out', async () => {

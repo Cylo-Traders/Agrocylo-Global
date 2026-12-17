@@ -1,12 +1,26 @@
 import { prisma } from '../config/database.js';
 
 const UNITS = ['kg', 'bag', 'crate', 'piece', 'litre', 'dozen', 'bunch'] as const;
-const CATEGORIES = ['Vegetables', 'Fruits', 'Grains', 'Tubers', 'Livestock', 'Other'] as const;
+const UNKNOWN_UNIT = 'unknown';
+const UNKNOWN_CATEGORY = 'Uncategorized';
 type Unit = (typeof UNITS)[number];
 
-const BATCH_SIZE = 1000;
-const DEFAULT_INTENT_LIMIT = 50;
-const MAX_INTENT_LIMIT = 200;
+export interface DemandUnitSummary {
+  unit: string;
+  total_volume: string;
+  category_breakdown: Record<string, string>;
+}
+
+function normalizeDemandUnit(value: string | null | undefined): string {
+  const trimmed = value?.trim().toLowerCase();
+  return trimmed ? trimmed : UNKNOWN_UNIT;
+}
+
+function formatDemandQty(value: number): string {
+  return String(Math.round(value * 1_000_000) / 1_000_000);
+}
+
+const MAX_ROWS = 1000;
 
 type DemandRow = Awaited<ReturnType<typeof prisma.buyerDemand.findMany>>[number];
 
@@ -71,7 +85,97 @@ async function coordsByWallet(rows: DemandRow[]): Promise<Map<string, [number, n
   return map;
 }
 
-async function formatBuyerIntents(rows: DemandRow[]) {
+async function lookupProductCategories(cropNames: string[]): Promise<Map<string, string>> {
+  const byCrop = new Map<string, string>();
+  if (cropNames.length === 0 || typeof prisma.product?.findMany !== 'function') {
+    return byCrop;
+  }
+  const products = await prisma.product.findMany({
+    where: { name: { in: cropNames, mode: 'insensitive' } },
+    select: { name: true, category: true },
+  });
+  for (const product of products ?? []) {
+    const category = product.category?.trim();
+    const key = product.name.trim().toLowerCase();
+    if (category && !byCrop.has(key)) {
+      byCrop.set(key, category);
+    }
+  }
+  return byCrop;
+}
+
+function resolveRowCategory(row: DemandRow, productCategories: Map<string, string>): string {
+  const inlineCategory = (row as DemandRow & { category?: string | null }).category?.trim();
+  if (inlineCategory) return inlineCategory;
+  const matched = productCategories.get(row.cropName.trim().toLowerCase());
+  return matched || UNKNOWN_CATEGORY;
+}
+
+export async function getDemandData() {
+  const [rows, intents, heatMap, trend] = await Promise.all([
+    recentDemands(),
+    getBuyerIntents(),
+    getHeatMap(),
+    getTrend(30),
+  ]);
+  const cropNames = Array.from(new Set(rows.map((r) => r.cropName.trim()).filter(Boolean)));
+  const productCategories = await lookupProductCategories(cropNames);
+
+  const buckets = new Map<string, { total: number; categories: Map<string, number> }>();
+  for (const row of rows) {
+    const unit = normalizeDemandUnit(row.unit);
+    const category = resolveRowCategory(row, productCategories);
+    const quantity = qty(row);
+    let bucket = buckets.get(unit);
+    if (!bucket) {
+      bucket = { total: 0, categories: new Map<string, number>() };
+      buckets.set(unit, bucket);
+    }
+    bucket.total += quantity;
+    bucket.categories.set(category, (bucket.categories.get(category) ?? 0) + quantity);
+  }
+
+  const totalsByUnit: DemandUnitSummary[] = Array.from(buckets.entries())
+    .sort(([unitA, a], [unitB, b]) => {
+      if (unitA === UNKNOWN_UNIT && unitB !== UNKNOWN_UNIT) return 1;
+      if (unitB === UNKNOWN_UNIT && unitA !== UNKNOWN_UNIT) return -1;
+      if (b.total !== a.total) return b.total - a.total;
+      return unitA.localeCompare(unitB);
+    })
+    .map(([unit, bucket]) => {
+      const breakdown: Record<string, string> = {};
+      for (const [category, sum] of bucket.categories.entries()) {
+        breakdown[category] = formatDemandQty(sum);
+      }
+      return {
+        unit,
+        total_volume: formatDemandQty(bucket.total),
+        category_breakdown: breakdown,
+      };
+    });
+
+  const primary = totalsByUnit[0] ?? {
+    unit: 'kg' as Unit,
+    total_volume: '0',
+    category_breakdown: {},
+  };
+
+  return {
+    volume: {
+      total_volume: primary.total_volume,
+      unit: primary.unit,
+      category_breakdown: primary.category_breakdown,
+      totals_by_unit: totalsByUnit,
+      has_mixed_units: totalsByUnit.length > 1,
+    },
+    intents,
+    heatMap,
+    trend,
+  };
+}
+
+export async function getBuyerIntents(limit = 50) {
+  const rows = (await recentDemands()).slice(0, limit);
   const coords = await coordsByWallet(rows);
   const names = await prisma.profile.findMany({
     where: { walletAddress: { in: [...new Set(rows.map((r) => r.buyerWallet))] } },

@@ -46,6 +46,7 @@ const dbMock = vi.hoisted(() => {
     },
     order: {
       create: vi.fn(),
+      findUnique: vi.fn().mockResolvedValue(null),
     },
     $queryRaw: vi.fn(),
     $transaction: vi.fn(async (cb: (client: any) => Promise<unknown>) => cb(mock.prisma as never)),
@@ -63,9 +64,26 @@ vi.mock('./notificationService.js', () => ({
   },
 }));
 
+const chainMock = vi.hoisted(() => ({
+  submitGroupOrderBatchOnChain: vi.fn(),
+  confirmGroupOrderBatchOnChain: vi.fn(),
+}));
+
+vi.mock('./groupOrderChainService.js', () => ({
+  submitGroupOrderBatchOnChain: chainMock.submitGroupOrderBatchOnChain,
+  confirmGroupOrderBatchOnChain: chainMock.confirmGroupOrderBatchOnChain,
+  isValidChainTxHash: (txHash: string | null | undefined) =>
+    Boolean(txHash && !txHash.startsWith('group-batch:') && /^[0-9a-f]{64}$/i.test(txHash)),
+}));
+
 import { prisma } from '../config/database.js';
 import { NotificationService } from './notificationService.js';
-import { createOrJoinGroupOrder, expireGroupOrders } from './groupOrderService.js';
+import {
+  createOrJoinGroupOrder,
+  expireGroupOrders,
+  finalizeReadyGroupOrders,
+  reconcileGroupOrderBatch,
+} from './groupOrderService.js';
 
 const prismaMock = prisma as unknown as {
   product: { findUnique: ReturnType<typeof vi.fn> };
@@ -95,7 +113,9 @@ beforeEach(() => {
 });
 
 describe('groupOrderService', () => {
-  it('submits the batch when the threshold is reached', async () => {
+  const REAL_TX_HASH = 'a'.repeat(64);
+
+  it('submits & confirms batch before marking FULFILLED (#1520)', async () => {
     prismaMock.product.findUnique.mockResolvedValue({
       id: 'p1',
       farmerWallet: 'FARMER',
@@ -141,18 +161,15 @@ describe('groupOrderService', () => {
       createdAt: new Date('2026-07-27T00:00:00.000Z'),
       updatedAt: new Date('2026-07-27T00:00:00.000Z'),
     } as never);
-    prismaMock.groupOrder.update.mockResolvedValue({
+
+    const finalizingOrder = {
       id: 'go1',
       productId: 'p1',
       farmerWallet: 'FARMER',
-      targetQuantity: {
-        toString: () => '5',
-      },
-      committedQuantity: {
-        toString: () => '5',
-      },
+      targetQuantity: { toString: () => '5' },
+      committedQuantity: { toString: () => '5' },
       currency: 'USDC',
-      status: 'PENDING',
+      status: 'FINALIZING',
       windowEndsAt: new Date('2026-07-27T01:00:00.000Z'),
       batchTxHash: null,
       fulfilledAt: null,
@@ -163,12 +180,8 @@ describe('groupOrderService', () => {
         {
           id: 'c1',
           buyerWallet: 'BUYER',
-          quantity: {
-            toString: () => '5',
-          },
-          unitPrice: {
-            toString: () => '12.50',
-          },
+          quantity: { toString: () => '5' },
+          unitPrice: { toString: () => '12.50' },
           currency: 'USDC',
           status: 'RESERVED',
           orderIdOnChain: null,
@@ -176,46 +189,35 @@ describe('groupOrderService', () => {
           updatedAt: new Date('2026-07-27T00:00:00.000Z'),
         },
       ],
-    } as never);
-    prismaMock.groupOrder.findUnique.mockResolvedValue({
-      id: 'go1',
-      productId: 'p1',
-      farmerWallet: 'FARMER',
-      targetQuantity: {
-        toString: () => '5',
-      },
-      committedQuantity: {
-        toString: () => '5',
-      },
-      currency: 'USDC',
+    };
+    const fulfilledOrder = {
+      ...finalizingOrder,
       status: 'FULFILLED',
-      windowEndsAt: new Date('2026-07-27T01:00:00.000Z'),
-      batchTxHash: 'group-batch:go1:abc',
+      batchTxHash: REAL_TX_HASH,
       fulfilledAt: new Date('2026-07-27T00:10:00.000Z'),
-      expiredAt: null,
-      createdAt: new Date('2026-07-27T00:00:00.000Z'),
-      updatedAt: new Date('2026-07-27T00:10:00.000Z'),
       contributions: [
         {
-          id: 'c1',
-          buyerWallet: 'BUYER',
-          quantity: {
-            toString: () => '5',
-          },
-          unitPrice: {
-            toString: () => '12.50',
-          },
-          currency: 'USDC',
+          ...finalizingOrder.contributions[0],
           status: 'FULFILLED',
-          orderIdOnChain: 'go1:c1',
-          createdAt: new Date('2026-07-27T00:00:00.000Z'),
-          updatedAt: new Date('2026-07-27T00:10:00.000Z'),
+          orderIdOnChain: '42',
         },
       ],
+    };
+
+    prismaMock.groupOrder.update.mockResolvedValue({
+      ...finalizingOrder,
+      status: 'PENDING',
     } as never);
-    prismaMock.order.create.mockResolvedValue({
-      orderIdOnChain: 'go1:c1',
-    } as never);
+    prismaMock.groupOrder.findUnique
+      .mockResolvedValueOnce(finalizingOrder as never)
+      .mockResolvedValueOnce(finalizingOrder as never)
+      .mockResolvedValueOnce(fulfilledOrder as never);
+    chainMock.submitGroupOrderBatchOnChain.mockResolvedValue({
+      status: 'CONFIRMED',
+      txHash: REAL_TX_HASH,
+      orderIdsByContribution: { c1: '42' },
+    });
+    prismaMock.order.create.mockResolvedValue({ orderIdOnChain: '42' } as never);
 
     const result = await createOrJoinGroupOrder({
       productId: 'p1',
@@ -225,17 +227,192 @@ describe('groupOrderService', () => {
     });
 
     expect(result.thresholdReached).toBe(true);
-    expect(result.submittedOrders).toEqual(['go1:c1']);
+    expect(result.batchTxHash).toBe(REAL_TX_HASH);
+    expect(result.batchTxHash).not.toMatch(/^group-batch:/);
+    expect(result.submittedOrders).toEqual(['42']);
     expect(result.status).toBe('FULFILLED');
-    expect(prismaMock.order.create).toHaveBeenCalledTimes(1);
-    expect(prismaMock.groupOrder.updateMany).toHaveBeenCalledWith(
+    expect(prismaMock.order.create).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: expect.objectContaining({ id: 'go1', status: 'PENDING' }),
-        data: { status: 'FINALIZING' },
+        data: expect.objectContaining({
+          orderIdOnChain: '42',
+          txHash: REAL_TX_HASH,
+        }),
       })
     );
     expect(prismaMock.$queryRaw).toHaveBeenCalledTimes(1);
     expect(NotificationService.notify).toHaveBeenCalled();
+  });
+
+  it('retains FULFILLING while pending & confirms without resubmitting (#1520)', async () => {
+    const pendingOrder = {
+      id: 'go2',
+      productId: 'p1',
+      farmerWallet: 'FARMER',
+      targetQuantity: { toString: () => '5' },
+      committedQuantity: { toString: () => '5' },
+      currency: 'USDC',
+      status: 'FINALIZING',
+      windowEndsAt: new Date('2026-07-27T01:00:00.000Z'),
+      batchTxHash: null,
+      fulfilledAt: null,
+      expiredAt: null,
+      createdAt: new Date('2026-07-27T00:00:00.000Z'),
+      updatedAt: new Date('2026-07-27T00:00:00.000Z'),
+      contributions: [
+        {
+          id: 'c2',
+          buyerWallet: 'BUYER',
+          quantity: { toString: () => '5' },
+          unitPrice: { toString: () => '12.50' },
+          currency: 'USDC',
+          status: 'RESERVED',
+          orderIdOnChain: null,
+          createdAt: new Date('2026-07-27T00:00:00.000Z'),
+          updatedAt: new Date('2026-07-27T00:00:00.000Z'),
+        },
+      ],
+    };
+    const fulfillingOrder = {
+      ...pendingOrder,
+      status: 'FULFILLING',
+      batchTxHash: REAL_TX_HASH,
+    };
+    const confirmedOrder = {
+      ...fulfillingOrder,
+      status: 'FULFILLED',
+      fulfilledAt: new Date('2026-07-27T00:05:00.000Z'),
+      contributions: [
+        {
+          ...pendingOrder.contributions[0],
+          status: 'FULFILLED',
+          orderIdOnChain: '77',
+        },
+      ],
+    };
+
+    prismaMock.groupOrder.findMany.mockResolvedValueOnce([{ id: 'go2' }] as never);
+    prismaMock.groupOrder.findUnique
+      .mockResolvedValueOnce(pendingOrder as never)
+      .mockResolvedValueOnce(pendingOrder as never);
+    chainMock.submitGroupOrderBatchOnChain.mockResolvedValueOnce({
+      status: 'PENDING_CONFIRMATION',
+      txHash: REAL_TX_HASH,
+      orderIdsByContribution: {},
+    });
+
+    await finalizeReadyGroupOrders();
+
+    expect(prismaMock.order.create).not.toHaveBeenCalled();
+    expect(prismaMock.groupOrder.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: 'FULFILLING',
+          batchTxHash: REAL_TX_HASH,
+          fulfilledAt: null,
+        }),
+      })
+    );
+
+    // Confirms already-submitted hash without re-submitting
+    prismaMock.groupOrder.findUnique
+      .mockResolvedValueOnce(fulfillingOrder as never)
+      .mockResolvedValueOnce(fulfillingOrder as never)
+      .mockResolvedValueOnce(fulfillingOrder as never)
+      .mockResolvedValueOnce(confirmedOrder as never);
+    chainMock.confirmGroupOrderBatchOnChain.mockResolvedValueOnce({
+      status: 'CONFIRMED',
+      txHash: REAL_TX_HASH,
+      orderIdsByContribution: { c2: '77' },
+    });
+
+    const reconciled = await reconcileGroupOrderBatch('go2', 'BUYER');
+
+    expect(chainMock.submitGroupOrderBatchOnChain).toHaveBeenCalledTimes(1);
+    expect(chainMock.confirmGroupOrderBatchOnChain).toHaveBeenCalledWith(
+      REAL_TX_HASH,
+      expect.any(Array)
+    );
+    expect(reconciled.status).toBe('FULFILLED');
+    expect(reconciled.submittedOrders).toEqual(['77']);
+  });
+
+  it('reverts to FINALIZING on failure and retries without duplicates (#1520)', async () => {
+    const finalizingOrder = {
+      id: 'go3',
+      productId: 'p1',
+      farmerWallet: 'FARMER',
+      targetQuantity: { toString: () => '5' },
+      committedQuantity: { toString: () => '5' },
+      currency: 'USDC',
+      status: 'FINALIZING',
+      windowEndsAt: new Date('2026-07-27T01:00:00.000Z'),
+      batchTxHash: null,
+      fulfilledAt: null,
+      expiredAt: null,
+      createdAt: new Date('2026-07-27T00:00:00.000Z'),
+      updatedAt: new Date('2026-07-27T00:00:00.000Z'),
+      contributions: [
+        {
+          id: 'c3',
+          buyerWallet: 'BUYER',
+          quantity: { toString: () => '5' },
+          unitPrice: { toString: () => '12.50' },
+          currency: 'USDC',
+          status: 'RESERVED',
+          orderIdOnChain: null,
+          createdAt: new Date('2026-07-27T00:00:00.000Z'),
+          updatedAt: new Date('2026-07-27T00:00:00.000Z'),
+        },
+      ],
+    };
+    const fulfilledOrder = {
+      ...finalizingOrder,
+      status: 'FULFILLED',
+      batchTxHash: REAL_TX_HASH,
+      fulfilledAt: new Date('2026-07-27T00:08:00.000Z'),
+      contributions: [
+        {
+          ...finalizingOrder.contributions[0],
+          status: 'FULFILLED',
+          orderIdOnChain: '88',
+        },
+      ],
+    };
+
+    prismaMock.groupOrder.findUnique
+      .mockResolvedValueOnce(finalizingOrder as never)
+      .mockResolvedValueOnce(finalizingOrder as never)
+      .mockResolvedValueOnce(finalizingOrder as never)
+      .mockResolvedValueOnce(finalizingOrder as never);
+    chainMock.submitGroupOrderBatchOnChain.mockResolvedValueOnce({
+      status: 'FAILED',
+      orderIdsByContribution: {},
+      error: 'RPC unavailable',
+    });
+
+    const failedAttempt = await reconcileGroupOrderBatch('go3', 'FARMER');
+
+    expect(failedAttempt.status).toBe('FINALIZING');
+    expect(failedAttempt.batchTxHash).toBeNull();
+    expect(failedAttempt.confirmationStatus).toBe('failed');
+    expect(prismaMock.order.create).not.toHaveBeenCalled();
+
+    // Retry succeeds cleanly without creating duplicate orders
+    prismaMock.groupOrder.findUnique
+      .mockResolvedValueOnce(finalizingOrder as never)
+      .mockResolvedValueOnce(finalizingOrder as never)
+      .mockResolvedValueOnce(finalizingOrder as never)
+      .mockResolvedValueOnce(fulfilledOrder as never);
+    chainMock.submitGroupOrderBatchOnChain.mockResolvedValueOnce({
+      status: 'CONFIRMED',
+      txHash: REAL_TX_HASH,
+      orderIdsByContribution: { c3: '88' },
+    });
+
+    const retryResult = await reconcileGroupOrderBatch('go3', 'FARMER');
+    expect(retryResult.status).toBe('FULFILLED');
+    expect(retryResult.submittedOrders).toEqual(['88']);
+    expect(prismaMock.order.create).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the pool open when the threshold is not reached', async () => {
