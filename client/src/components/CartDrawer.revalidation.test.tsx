@@ -2,6 +2,9 @@ import React from "react";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import CartDrawer from "./CartDrawer";
+import { toDatetimeLocalMin } from "@/lib/validation";
+
+const FUTURE_DEADLINE = toDatetimeLocalMin(new Date(Date.now() + 24 * 60 * 60 * 1000));
 
 const m = vi.hoisted(() => ({
   getConfirmedCart: vi.fn(),
@@ -109,7 +112,7 @@ async function startCheckout() {
   render(<CartDrawer />);
   fireEvent.click(screen.getByText("Proceed to Checkout"));
   fireEvent.change(screen.getByLabelText(/Delivery deadline/i), {
-    target: { value: "2026-12-01T10:00" },
+    target: { value: FUTURE_DEADLINE },
   });
   fireEvent.click(screen.getByText("Confirm & Create Escrow Orders"));
 }

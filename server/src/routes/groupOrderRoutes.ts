@@ -1,7 +1,11 @@
 import express from 'express';
 import { ApiError, sendProblem } from '../http/errors.js';
 import { requireWallet, type WalletRequest } from '../middleware/walletAuth.js';
-import { createOrJoinGroupOrder, getGroupOrderById } from '../services/groupOrderService.js';
+import {
+  createOrJoinGroupOrder,
+  getGroupOrderById,
+  reconcileGroupOrderBatch,
+} from '../services/groupOrderService.js';
 
 const router = express.Router();
 
@@ -44,6 +48,27 @@ router.get('/group-orders/:id', requireWallet, async (req: WalletRequest, res, n
       throw new ApiError(403, 'Forbidden', 'You do not have access to this group order');
     }
 
+    res.status(200).json(result);
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/group-orders/:id/reconcile', requireWallet, async (req: WalletRequest, res, next) => {
+  try {
+    if (!req.walletAddress) {
+      throw new ApiError(401, 'Unauthorized', 'Missing wallet');
+    }
+
+    const body = (req.body ?? {}) as { tx_hash?: unknown; signed_xdr?: unknown };
+    const txHash = typeof body.tx_hash === 'string' ? body.tx_hash.trim() : undefined;
+    const signedXdr = typeof body.signed_xdr === 'string' ? body.signed_xdr.trim() : undefined;
+
+    const result = await reconcileGroupOrderBatch(
+      String(req.params['id'] ?? ''),
+      req.walletAddress,
+      { txHash, signedXdr }
+    );
     res.status(200).json(result);
   } catch (error) {
     next(error);

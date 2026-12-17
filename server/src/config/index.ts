@@ -15,9 +15,6 @@ export function parseAllowedOrigins(raw: string | undefined): string[] {
     .filter(Boolean);
 }
 
-// in the config object, replacing the current line 22:
-allowedOrigins: parseAllowedOrigins(process.env.ALLOWED_ORIGINS),
-
 const envSchema = z
   .object({
     NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -123,7 +120,7 @@ validateContractWatcherConfig(
 export const config = {
   port: env.PORT,
   nodeEnv: env.NODE_ENV,
-  allowedOrigins: env.ALLOWED_ORIGINS.split(',').map((origin) => origin.trim()),
+  allowedOrigins: parseAllowedOrigins(env.ALLOWED_ORIGINS),
   redisUrl: env.REDIS_URL,
   runWorkers: env.RUN_WORKERS,
   runContractWatcher: env.RUN_CONTRACT_WATCHER,

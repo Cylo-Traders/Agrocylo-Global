@@ -601,3 +601,68 @@ fn test_get_farmer_campaigns_pagination_boundaries_and_overflow() {
         0
     );
 }
+
+#[test]
+fn test_batch_to_order_provenance_links_bounded_and_paginated() {
+    let (env, client, _, _, production_contract, _, farmer_one, _) = setup_test();
+    client.register_farmer(&farmer_one);
+    client.register_campaign(&production_contract, &1, &farmer_one, &None);
+
+    let batch_id = client.mint_batch(
+        &production_contract,
+        &1,
+        &farmer_one,
+        &String::from_str(&env, "Maize"),
+        &100,
+        &500,
+    );
+
+    for order_id in 1..=50u64 {
+        client.link_batch_to_order(&production_contract, &batch_id, &order_id);
+    }
+
+    let batch = client.get_batch(&batch_id).unwrap();
+    assert_eq!(batch.linked_order_count, 50);
+
+    let err = client.try_link_batch_to_order(&production_contract, &batch_id, &51);
+    assert_eq!(err.unwrap_err().unwrap(), RegistryError::ProvenanceLinkLimitReached);
+
+    let page1 = client.get_batch_orders(&batch_id, &0, &20);
+    assert_eq!(page1.len(), 20);
+    assert_eq!(page1.get(0).unwrap(), 1);
+    assert_eq!(page1.get(19).unwrap(), 20);
+
+    let page3 = client.get_batch_orders(&batch_id, &40, &20);
+    assert_eq!(page3.len(), 10);
+    assert_eq!(page3.get(0).unwrap(), 41);
+    assert_eq!(page3.get(9).unwrap(), 50);
+
+    // Order -> batches direction is also bounded at 50 links
+    for _ in 1..=50u64 {
+        let b_id = client.mint_batch(
+            &production_contract,
+            &1,
+            &farmer_one,
+            &String::from_str(&env, "Maize"),
+            &100,
+            &100,
+        );
+        client.link_batch_to_order(&production_contract, &b_id, &999);
+    }
+    let overflow_batch_id = client.mint_batch(
+        &production_contract,
+        &1,
+        &farmer_one,
+        &String::from_str(&env, "Maize"),
+        &100,
+        &100,
+    );
+    let order_cap_err =
+        client.try_link_batch_to_order(&production_contract, &overflow_batch_id, &999);
+    assert_eq!(order_cap_err.unwrap_err().unwrap(), RegistryError::ProvenanceLinkLimitReached);
+
+    let history = client.get_batch_history(&999);
+    assert_eq!(history.len(), 50);
+    let paged = client.get_batch_history_page(&999, &45, &10);
+    assert_eq!(paged.len(), 5);
+}

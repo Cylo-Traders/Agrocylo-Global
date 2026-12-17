@@ -1,5 +1,10 @@
 import express from 'express';
-import { getBuyerIntents, getDemandData, getHeatMap, getTrend } from '../services/marketService.js';
+import {
+  getBuyerIntentsPage,
+  getDemandData,
+  getHeatMap,
+  getTrend,
+} from '../services/marketService.js';
 
 const router = express.Router();
 
@@ -12,10 +17,19 @@ router.get('/market/demand', async (_req, res, next) => {
   }
 });
 
-/** GET /market/buyer-intents — BuyerIntent[] */
-router.get('/market/buyer-intents', async (_req, res, next) => {
+/** GET /market/buyer-intents — bounded BuyerIntent[] with pagination metadata headers. */
+router.get('/market/buyer-intents', async (req, res, next) => {
   try {
-    res.status(200).json(await getBuyerIntents());
+    const rawLimit = Number.parseInt(String(req.query['limit'] ?? '50'), 10);
+    const rawPage = Number.parseInt(String(req.query['page'] ?? '1'), 10);
+    const limit = Number.isNaN(rawLimit) ? 50 : rawLimit;
+    const page = Number.isNaN(rawPage) ? 1 : rawPage;
+    const { items, meta } = await getBuyerIntentsPage(limit, page);
+    res.setHeader('X-Total-Count', String(meta.total));
+    res.setHeader('X-Page', String(meta.page));
+    res.setHeader('X-Limit', String(meta.limit));
+    res.setHeader('X-Truncated', String(meta.truncated));
+    res.status(200).json(items);
   } catch (e) {
     next(e);
   }

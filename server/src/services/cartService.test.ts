@@ -147,11 +147,13 @@ describe('cartService concurrency (issue #959)', () => {
   it('converges on the winning cart when two requests race creation (P2002)', async () => {
     const tx = {
       cart: {
-        // First call sees no active cart (both racers), the retry then finds the winner.
-        findFirst: vi.fn(async ({ where }: any) =>
-          where.status === 'active' && tx.cart.create.mock.calls.length > 0
-            ? { id: 'winner-cart', status: 'active' }
-            : null
+        // First call sees no active cart (both racers); retry finds winner & verifies ownership.
+        findFirst: vi.fn(
+          async ({ where }: { where: { id?: string; status?: string } }) =>
+            tx.cart.create.mock.calls.length > 0 &&
+            (where.status === 'active' || where.id === 'winner-cart')
+              ? { id: 'winner-cart', status: 'active' }
+              : null
         ),
         create: vi.fn().mockRejectedValue(Object.assign(new Error('unique'), { code: 'P2002' })),
       },
@@ -165,6 +167,9 @@ describe('cartService concurrency (issue #959)', () => {
       addItem('BUYER_WALLET', { product_id: 'product-1', quantity: '1' })
     ).rejects.toThrow('Product not found');
     expect(tx.cart.create).toHaveBeenCalledTimes(1);
+    expect(tx.cart.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 'winner-cart', buyerWallet: 'BUYER_WALLET' } })
+    );
   });
 
   it('checkout returns 409 when another request already checked the cart out', async () => {
@@ -202,5 +207,105 @@ describe('cartService concurrency (issue #959)', () => {
     const call = tx.cartItem.upsert.mock.calls[0]?.[0] as any;
     expect(call.update.quantity).toEqual({ increment: expect.anything() });
     expect(call.create.quantity).toBeDefined();
+  });
+});
+
+describe('cartService stock limit enforcement (#1514)', () => {
+  it('allows addItem when stockQuantity is null (unlimited/untracked) or exact stock', async () => {
+    for (const stockQuantity of [null, { toString: () => '5' }]) {
+      const tx = {
+        cart: {
+          findFirst: vi.fn().mockResolvedValue({ id: 'cart-1', status: 'active' }),
+        },
+        product: {
+          findUnique: vi.fn().mockResolvedValue({
+            id: 'product-1',
+            farmerWallet: 'FARMER_WALLET',
+            pricePerUnit: { toString: () => '10' },
+            currency: 'XLM',
+            isAvailable: true,
+            stockQuantity,
+          }),
+        },
+        cartItem: {
+          findUnique: vi.fn().mockResolvedValue(null),
+          upsert: vi.fn().mockResolvedValue({ id: 'item-1' }),
+          findMany: vi.fn().mockResolvedValue([CART_ITEM]),
+        },
+      };
+      mockTransaction.mockImplementation((cb: any) => cb(tx));
+      await expect(addItem('BUYER_WALLET', { product_id: 'product-1', quantity: '5' })).resolves.toBeDefined();
+    }
+  });
+
+  it('rejects addItem and updateItemQuantity with 409 when exceeding finite stock', async () => {
+    const addTx = {
+      cart: { findFirst: vi.fn().mockResolvedValue({ id: 'cart-1', status: 'active' }) },
+      product: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'product-1',
+          farmerWallet: 'FARMER_WALLET',
+          pricePerUnit: { toString: () => '10' },
+          currency: 'XLM',
+          isAvailable: true,
+          stockQuantity: { toString: () => '5' },
+        }),
+      },
+      cartItem: {
+        findUnique: vi.fn().mockResolvedValue({ quantity: { toString: () => '3' } }),
+      },
+    };
+    mockTransaction.mockImplementation((cb: any) => cb(addTx));
+    await expect(
+      addItem('BUYER_WALLET', { product_id: 'product-1', quantity: '3' })
+    ).rejects.toMatchObject({ status: 409 });
+
+    const updateTx = {
+      cartItem: {
+        findFirst: vi.fn().mockResolvedValue({
+          cartId: 'cart-1',
+          cart: { status: 'active' },
+          product: { isAvailable: true, stockQuantity: { toString: () => '4' } },
+        }),
+      },
+    };
+    mockTransaction.mockImplementation((cb: any) => cb(updateTx));
+    await expect(updateItemQuantity('BUYER_WALLET', 'item-1', '5')).rejects.toMatchObject({
+      status: 409,
+    });
+  });
+
+  it('blocks checkout when stock dropped or concurrent buyer claimed the remaining units', async () => {
+    const itemWithFiniteStock = {
+      ...CART_ITEM,
+      quantity: { toString: () => '5' },
+      product: { ...CART_ITEM.product, stockQuantity: { toString: () => '5' } },
+    };
+
+    let remaining = 5;
+    mockTransaction.mockImplementation((cb: any) => {
+      const tx = {
+        cart: {
+          findFirst: vi.fn().mockResolvedValue({ id: 'cart-1', status: 'active' }),
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        },
+        cartItem: {
+          findMany: vi.fn().mockResolvedValue([itemWithFiniteStock]),
+        },
+        product: {
+          updateMany: vi.fn(async () => {
+            if (remaining >= 5) {
+              remaining -= 5;
+              return { count: 1 };
+            }
+            return { count: 0 };
+          }),
+        },
+      };
+      return cb(tx);
+    });
+
+    await expect(checkout('BUYER_1')).resolves.toMatchObject({ orders: expect.any(Array) });
+    await expect(checkout('BUYER_2')).rejects.toMatchObject({ status: 409 });
   });
 });
