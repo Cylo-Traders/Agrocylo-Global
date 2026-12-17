@@ -28,6 +28,11 @@ function assertBodyWalletMatchesSession(body: unknown, sessionWallet: string): v
   }
 }
 
+/**
+ * Public farmer directory (`GET /locations/farmers`).
+ * Defaults to public locations for `FARMER` and `SELLER` profiles; optional `role` query supports
+ * `'FARMER'` or `'SELLER'` only and rejects unrelated roles cleanly.
+ */
 router.get('/locations/farmers', async (req, res, next) => {
   try {
     const data = await getFarmerLocations(req.query);

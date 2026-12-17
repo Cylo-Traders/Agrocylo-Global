@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../config/database.js', () => ({
   prisma: {
-    buyerDemand: { findMany: vi.fn() },
+    buyerDemand: { findMany: vi.fn(), count: vi.fn() },
     location: { findMany: vi.fn() },
     profile: { findMany: vi.fn() },
   },
@@ -36,6 +36,7 @@ beforeEach(() => {
     row({}),
     row({ id: 'd2', buyerWallet: 'gb2', region: 'Abuja', quantityWanted: '50' }),
   ] as any);
+  vi.mocked(prisma.buyerDemand.count).mockResolvedValue(2);
   vi.mocked(prisma.location.findMany).mockResolvedValue([
     { walletAddress: 'gb1', lat: 6.5, lng: 3.4 },
     { walletAddress: 'gb2', lat: 9, lng: 7.4 },
@@ -83,5 +84,51 @@ describe('/market/* (#1134)', () => {
     expect(res.body.intents).toHaveLength(2);
     expect(res.body.heatMap).toHaveLength(2);
     expect(res.body.trend).toHaveLength(30);
+  });
+
+  it('excludes private locations and coarsens public coordinates (#1516)', async () => {
+    vi.mocked(prisma.location.findMany).mockResolvedValue([
+      { walletAddress: 'gb1', lat: 6.54821, lng: 3.39184, is_public: true },
+      { walletAddress: 'gb2', lat: 9.08211, lng: 7.49812, is_public: false },
+    ] as any);
+
+    const demandRes = await request(app).get('/market/demand');
+    expect(demandRes.status).toBe(200);
+    expect(prisma.location.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ is_public: true }),
+      })
+    );
+    expect(demandRes.body.intents[0].location.coordinates).toEqual([6.5, 3.4]);
+    expect(demandRes.body.intents[1].location.coordinates).toEqual([0, 0]);
+    expect(demandRes.body.heatMap).toEqual([{ coordinates: [6.5, 3.4], intensity: 1, label: 'Lagos' }]);
+  });
+
+  it('aggregates demand beyond 1,000 rows without silent truncation (#1517)', async () => {
+    const firstBatch = Array.from({ length: 1000 }, (_, i) =>
+      row({ id: `batch1-${i}`, buyerWallet: 'gb1', quantityWanted: '2' })
+    );
+    const secondBatch = Array.from({ length: 250 }, (_, i) =>
+      row({ id: `batch2-${i}`, buyerWallet: 'gb1', quantityWanted: '4' })
+    );
+    vi.mocked(prisma.buyerDemand.findMany).mockImplementation(async ({ skip = 0, take = 50 }: any) => {
+      if (skip === 0 && take === 1000) return firstBatch as any;
+      if (skip === 1000 && take === 1000) return secondBatch as any;
+      return firstBatch.slice(skip, skip + take) as any;
+    });
+    vi.mocked(prisma.buyerDemand.count).mockResolvedValue(1250);
+
+    const res = await request(app).get('/market/demand');
+    expect(res.status).toBe(200);
+    // 1000 * 2 + 250 * 4 = 3000 total volume across both pages
+    expect(res.body.volume.total_volume).toBe('3000');
+    expect(res.body.intents).toHaveLength(50);
+    expect(res.body.intents_meta).toEqual({
+      total: 1250,
+      page: 1,
+      limit: 50,
+      truncated: true,
+    });
+    expect(res.body.trend.at(-1)).toEqual({ date: now.toISOString().slice(0, 10), volume: 3000 });
   });
 });
