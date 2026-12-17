@@ -252,11 +252,17 @@ function uploadFormDataWithProgress<T>(
   formData: FormData,
   onProgress: (fraction: number) => void,
 ): Promise<T> {
+  // 60-second timeout. A stalled upload rejects within this window rather
+  // than leaving the promise pending indefinitely (Issue #1506).
+  const UPLOAD_TIMEOUT_MS = 60_000;
+
   return new Promise<T>((resolve, reject) => {
     const url = `${API_BASE_URL}${path.startsWith("/") ? path : `/${path}`}`;
     const xhr = new XMLHttpRequest();
     xhr.open("POST", url);
     xhr.responseType = "json";
+    // Must set xhr.timeout before send() for the ontimeout handler to fire.
+    xhr.timeout = UPLOAD_TIMEOUT_MS;
 
     const accessToken = getAccessToken();
     if (accessToken) xhr.setRequestHeader("Authorization", `Bearer ${accessToken}`);
@@ -283,7 +289,11 @@ function uploadFormDataWithProgress<T>(
       reject(new Error(message));
     };
     xhr.onerror = () => reject(new Error("Upload failed due to a network error."));
-    xhr.ontimeout = () => reject(new Error("Upload timed out."));
+    xhr.ontimeout = () =>
+      reject(new Error(`Upload timed out after ${UPLOAD_TIMEOUT_MS / 1000}s. Please retry.`));
+    // Issue #1506: an abort (e.g. triggered by xhr.abort()) must reject with a
+    // clear cancellation error so the caller can restore the retry state.
+    xhr.onabort = () => reject(new Error("Upload was cancelled."));
 
     xhr.send(formData);
   });

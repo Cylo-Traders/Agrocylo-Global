@@ -134,6 +134,13 @@ export default function ProductFormModal({
   const updateProductMutation = useUpdateProduct();
   const saving = createProductMutation.isPending || updateProductMutation.isPending;
 
+  // Issue #1507: track whether a submission is still in progress (including
+  // all image uploads and the success refresh). The mutation .isPending flag
+  // drops to false once the create/update resolves, before uploads complete,
+  // which would re-enable the submit button mid-upload and allow double-submit.
+  const [submitting, setSubmitting] = useState(false);
+  const isLocked = saving || submitting;
+
   useEffect(() => {
     if (!open) {
       for (const item of imageItemsRef.current) {
@@ -142,6 +149,7 @@ export default function ProductFormModal({
       imageItemsRef.current = [];
       setImageItems([]);
       setUploadAnnouncement("");
+      setSubmitting(false);
       return;
     }
     setErrors({});
@@ -235,8 +243,11 @@ export default function ProductFormModal({
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
+    // Issue #1507: prevent a second concurrent submission while one is active.
+    if (isLocked) return;
     if (!validate()) return;
     setSaveError(null);
+    setSubmitting(true);
     try {
       // Product writes and image uploads require the API session. The wallet
       // can still be connected after a reload while its short-lived JWT has
@@ -329,6 +340,10 @@ export default function ProductFormModal({
         mode,
         stack: err instanceof Error ? err.stack : undefined,
       });
+    } finally {
+      // Issue #1507: always release the lock so the form returns to a
+      // retryable state whether the submission succeeded or failed.
+      setSubmitting(false);
     }
   }
 
@@ -599,11 +614,11 @@ export default function ProductFormModal({
               type="button"
               variant="outline"
               onClick={onClose}
-              disabled={saving}
+              disabled={isLocked}
             >
               Cancel
             </Button>
-            <Button type="submit" isLoading={saving} disabled={saving}>
+            <Button type="submit" isLoading={isLocked} disabled={isLocked}>
               {mode === "add" ? "List Product" : "Update Listing"}
             </Button>
           </DialogFooter>

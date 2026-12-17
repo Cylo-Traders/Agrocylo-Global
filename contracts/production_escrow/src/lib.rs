@@ -2377,19 +2377,25 @@ impl ProductionEscrowContract {
             if available <= 0 {
                 continue;
             }
-            env.storage().persistent().set(&claim_key, &true);
 
             let payout = if full_refund {
                 contribution.min(available)
             } else {
                 match checked_mul(initial_available, contribution) {
                     Ok(prod) => (prod / campaign.total_raised).min(available),
+                    // Arithmetic failure: skip without marking claimed so the
+                    // investor can recover via a later call or refund().
                     Err(_) => continue,
                 }
             };
+            // Only persist the claim marker once a positive payout is
+            // established. A zero-rounded pro-rata share is not claimed here;
+            // the investor remains eligible for a later batch call or for the
+            // single-investor refund() once the pool grows (Issue #1522).
             if payout <= 0 {
                 continue;
             }
+            env.storage().persistent().set(&claim_key, &true);
 
             token_client.transfer(&env.current_contract_address(), &investor, &payout);
             total_refunded = checked_add(total_refunded, payout)?;
