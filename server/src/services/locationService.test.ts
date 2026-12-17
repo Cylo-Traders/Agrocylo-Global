@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../config/database.js', () => ({
-  prisma: { location: { upsert: vi.fn(), update: vi.fn(), findMany: vi.fn() } },
+  prisma: { location: { upsert: vi.fn(), update: vi.fn(), findMany: vi.fn(), count: vi.fn() } },
 }));
 
 const { prisma } = await import('../config/database.js');
@@ -12,6 +12,7 @@ const bad = expect.objectContaining({ status: 400 });
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(prisma.location.findMany).mockResolvedValue([]);
+  vi.mocked(prisma.location.count).mockResolvedValue(0);
 });
 
 describe('location validation (#1136)', () => {
@@ -49,5 +50,105 @@ describe('location validation (#1136)', () => {
   it('proximity query accepts all three or none', async () => {
     await expect(getFarmerLocations({ lat: '6', lng: '3', radius: '10' })).resolves.toBeDefined();
     await expect(getFarmerLocations({})).resolves.toBeDefined();
+  });
+});
+
+describe('location pagination (#1518)', () => {
+  it('uses bounded DB skip/take and deterministic orderBy for directory requests', async () => {
+    vi.mocked(prisma.location.count).mockResolvedValueOnce(5);
+    vi.mocked(prisma.location.findMany).mockResolvedValueOnce([
+      {
+        walletAddress: 'w3',
+        lat: 6.5,
+        lng: 3.3,
+        city: 'Lagos',
+        country: 'NG',
+        profile: { name: 'Farmer 3', role: 'FARMER', avatar_url: null, bio: null },
+      },
+      {
+        walletAddress: 'w4',
+        lat: 6.6,
+        lng: 3.4,
+        city: 'Lagos',
+        country: 'NG',
+        profile: { name: 'Farmer 4', role: 'FARMER', avatar_url: null, bio: null },
+      },
+    ] as never);
+
+    const res = await getFarmerLocations({ page: '2', limit: '2' });
+
+    expect(prisma.location.count).toHaveBeenCalledWith({ where: { is_public: true } });
+    expect(prisma.location.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { is_public: true },
+        orderBy: { walletAddress: 'asc' },
+        skip: 2,
+        take: 2,
+      })
+    );
+    expect(res.farmers.map((f) => f.wallet_address)).toEqual(['w3', 'w4']);
+    expect(res.meta).toEqual({ total: 5, page: 2, limit: 2, pages: 3 });
+  });
+
+  it('orders radius results deterministically without overlap or false positives', async () => {
+    // Same bounding box has 3 rows: w2 (closest), w1 (same distance/near), w_out (outside radius)
+    const rows = [
+      {
+        walletAddress: 'w3',
+        lat: 6.08,
+        lng: 3.0,
+        city: null,
+        country: null,
+        profile: { name: 'Mid', role: 'FARMER', avatar_url: null, bio: null },
+      },
+      {
+        walletAddress: 'w1',
+        lat: 6.01,
+        lng: 3.0,
+        city: null,
+        country: null,
+        profile: { name: 'Close B', role: 'FARMER', avatar_url: null, bio: null },
+      },
+      {
+        walletAddress: 'w0',
+        lat: 6.01,
+        lng: 3.0,
+        city: null,
+        country: null,
+        profile: { name: 'Close A', role: 'FARMER', avatar_url: null, bio: null },
+      },
+      {
+        walletAddress: 'w_corner',
+        lat: 6.09,
+        lng: 3.09,
+        city: null,
+        country: null,
+        profile: { name: 'Corner', role: 'FARMER', avatar_url: null, bio: null },
+      },
+    ];
+    vi.mocked(prisma.location.findMany).mockResolvedValue(rows as never);
+
+    const page1 = await getFarmerLocations({
+      lat: '6',
+      lng: '3',
+      radius: '11',
+      page: '1',
+      limit: '2',
+    });
+    const page2 = await getFarmerLocations({
+      lat: '6',
+      lng: '3',
+      radius: '11',
+      page: '2',
+      limit: '2',
+    });
+
+    expect(page1.meta).toEqual({ total: 3, page: 1, limit: 2, pages: 2 });
+    expect(page2.meta).toEqual({ total: 3, page: 2, limit: 2, pages: 2 });
+    expect(page1.farmers.map((f) => f.wallet_address)).toEqual(['w0', 'w1']);
+    expect(page2.farmers.map((f) => f.wallet_address)).toEqual(['w3']);
+    expect(page1.farmers.concat(page2.farmers).map((f) => f.wallet_address)).not.toContain(
+      'w_corner'
+    );
   });
 });
