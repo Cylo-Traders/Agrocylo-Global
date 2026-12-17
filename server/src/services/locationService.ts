@@ -130,22 +130,50 @@ export async function getFarmerLocations(query: unknown) {
     profile: { role: { in: prismaRoles } },
   };
 
-  // Use bounding box for initial filtering when proximity search is requested
-  // This leverages the composite index (lat, lng, is_public) for efficient pre-filtering
-  if (lat !== undefined && lng !== undefined && radius !== undefined) {
-    // Calculate bounding box in degrees (approximation)
-    // 1 degree latitude ≈ 111 km; longitude varies by latitude
+  const includeProfile = {
+    profile: { select: { name: true, role: true, avatar_url: true, bio: true } },
+  };
+  const deterministicOrder = { walletAddress: 'asc' as const };
+
+  let total = 0;
+  let pagedRows: Array<{
+    row: any;
+    distance_km: number | null;
+  }> = [];
+
+  if (!hasRadius) {
+    // Ordinary directory requests paginate in the database rather than loading all rows.
+    const countPromise =
+      typeof prisma.location?.count === 'function'
+        ? prisma.location.count({ where: whereClause })
+        : Promise.resolve<number | null>(null);
+    const [countedTotal, dbLocations] = await Promise.all([
+      countPromise,
+      prisma.location.findMany({
+        where: whereClause,
+        include: includeProfile,
+        orderBy: deterministicOrder,
+        skip,
+        take: limit,
+      }),
+    ]);
+    total = countedTotal ?? dbLocations.length;
+    pagedRows = dbLocations.map((row) => ({ row, distance_km: null }));
+  } else {
+    // Pre-filter with bounding box on indexed (lat, lng, is_public), then apply exact haversine
+    // and deterministic (distance, walletAddress) ordering before slicing the requested page.
     const latDelta = radius / 111;
-    const lngDelta = radius / (111 * Math.cos((lat * Math.PI) / 180));
+    const cosLat = Math.max(Math.abs(Math.cos((lat * Math.PI) / 180)), 1e-6);
+    const lngDelta = Math.min(360, radius / (111 * cosLat));
 
     whereClause.lat = { gte: lat - latDelta, lte: lat + latDelta };
     whereClause.lng = { gte: lng - lngDelta, lte: lng + lngDelta };
-  }
 
-  let locations = await prisma.location.findMany({
-    where: whereClause,
-    include: { profile: { select: { name: true, role: true, avatar_url: true, bio: true } } },
-  });
+    const candidates = await prisma.location.findMany({
+      where: whereClause,
+      include: includeProfile,
+      orderBy: deterministicOrder,
+    });
 
   // Defensive enforcement for private rows or non-farmer roles returned by mocks/unindexed sources.
   locations = locations.filter((l) => {
@@ -159,26 +187,25 @@ export async function getFarmerLocations(query: unknown) {
     locations = locations.filter((l) => haversine(lat, lng, l.lat, l.lng) <= radius);
   }
 
-  const total = locations.length;
-  const farmers = locations.slice(skip, skip + limit).map((location) => {
-    const distance_km =
-      lat !== undefined && lng !== undefined
-        ? Math.round(haversine(lat, lng, location.lat, location.lng) * 10) / 10
-        : null;
+    total = withinRadius.length;
+    pagedRows = withinRadius.slice(skip, skip + limit).map(({ row, distance }) => ({
+      row,
+      distance_km: Math.round(distance * 10) / 10,
+    }));
+  }
 
-    return {
-      wallet_address: (location as any).walletAddress ?? (location as any).wallet_address,
-      display_name: location.profile?.name ?? 'Farmer',
-      bio: location.profile?.bio ?? null,
-      avatar_url: location.profile?.avatar_url ?? null,
-      latitude: location.lat,
-      longitude: location.lng,
-      city: location.city ?? null,
-      country: location.country ?? null,
-      role: location.profile?.role ?? null,
-      distance_km,
-    };
-  });
+  const farmers = pagedRows.map(({ row: location, distance_km }) => ({
+    wallet_address: (location as any).walletAddress ?? (location as any).wallet_address,
+    display_name: location.profile?.name ?? 'Farmer',
+    bio: location.profile?.bio ?? null,
+    avatar_url: location.profile?.avatar_url ?? null,
+    latitude: location.lat,
+    longitude: location.lng,
+    city: location.city ?? null,
+    country: location.country ?? null,
+    role: location.profile?.role ?? null,
+    distance_km,
+  }));
 
   return { data: farmers, farmers, meta: { total, page, limit, pages: Math.ceil(total / limit) } };
 }

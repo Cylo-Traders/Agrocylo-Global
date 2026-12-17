@@ -1158,12 +1158,11 @@ impl ProductionEscrowContract {
 
         let mut campaign = load_campaign(&env, campaign_id)?;
 
-        // Only allow milestone advances during active production.
-        if campaign.status != CampaignStatus::Funded
-            && campaign.status != CampaignStatus::InProduction
+        // Only allow milestone advances after production has started (Issue #1525).
+        if campaign.status != CampaignStatus::InProduction
             && campaign.status != CampaignStatus::Harvested
         {
-            return Err(EscrowError::CampaignNotFundedOrBeyond);
+            return Err(EscrowError::CampaignNotInProduction);
         }
 
         // Verify caller is buyer or oracle (admin).
@@ -2182,43 +2181,19 @@ impl ProductionEscrowContract {
         if env.storage().persistent().has(&claim_key) {
             return Err(EscrowError::AlreadyClaimed);
         }
+
+        let token_client = token::Client::new(&env, &campaign.token);
+        let total_refunded = get_total_refunded(&env, campaign_id);
+        let payout = compute_campaign_refund_payout(&campaign, contribution, total_refunded)?;
+        if payout <= 0 {
+            return Err(EscrowError::NothingToClaim);
+        }
+
         env.storage().persistent().set(&claim_key, &true);
         // Extend TTL on refund to protect proof of payout (Issue #456).
         env.storage()
             .persistent()
             .extend_ttl(&claim_key, TTL_THRESHOLD, TTL_EXTEND);
-
-        let token_client = token::Client::new(&env, &campaign.token);
-        let total_refunded = get_total_refunded(&env, campaign_id);
-
-        // Determine refund amount based on campaign state at failure time.
-        // If no tranches were released, full refund is available.
-        if campaign.tranche_released <= 0 {
-            let available = campaign_available_pool(&campaign, total_refunded)?;
-            let payout = contribution.min(available);
-            if payout <= 0 {
-                return Err(EscrowError::NothingToClaim);
-            }
-            token_client.transfer(&env.current_contract_address(), &investor, &payout);
-            add_total_refunded(&env, campaign_id, payout)?;
-            env.events().publish(
-                (t_campaign(), symbol_short!("refunded")),
-                (campaign_id, investor, payout),
-            );
-            return Ok(payout);
-        }
-
-        // Proportional refund: remaining pool = raised + revenue - released - refunded.
-        let available = campaign_available_pool(&campaign, total_refunded)?;
-        if available <= 0 {
-            return Err(EscrowError::NothingToClaim);
-        }
-
-        let base_pool = campaign_available_pool(&campaign, 0)?;
-        let payout = (checked_mul(base_pool, contribution)? / campaign.total_raised).min(available);
-        if payout <= 0 {
-            return Err(EscrowError::NothingToClaim);
-        }
 
         token_client.transfer(&env.current_contract_address(), &investor, &payout);
         add_total_refunded(&env, campaign_id, payout)?;
@@ -2253,17 +2228,7 @@ impl ProductionEscrowContract {
             return 0;
         }
         let total_refunded = get_total_refunded(&env, campaign_id);
-        let available = match campaign_available_pool(&campaign, total_refunded) {
-            Ok(p) => p,
-            Err(_) => return 0,
-        };
-        if available <= 0 {
-            return 0;
-        }
-        if campaign.tranche_released <= 0 {
-            return contribution.min(available);
-        }
-        (checked_mul(available, contribution).unwrap_or(0) / campaign.total_raised).min(available)
+        compute_campaign_refund_payout(&campaign, contribution, total_refunded).unwrap_or(0)
     }
 
     // -----------------------------------------------------------------------
@@ -2354,8 +2319,6 @@ impl ProductionEscrowContract {
         let token_client = token::Client::new(&env, &campaign.token);
 
         let mut total_refunded = get_total_refunded(&env, campaign_id);
-        let initial_available = campaign_available_pool(&campaign, total_refunded)?;
-        let full_refund = campaign.tranche_released <= 0;
 
         let mut count: u32 = 0;
         let mut total: i128 = 0;
@@ -2373,23 +2336,15 @@ impl ProductionEscrowContract {
             if env.storage().persistent().has(&claim_key) {
                 continue;
             }
-            let available = campaign_available_pool(&campaign, total_refunded)?;
-            if available <= 0 {
-                continue;
-            }
-            env.storage().persistent().set(&claim_key, &true);
-
-            let payout = if full_refund {
-                contribution.min(available)
-            } else {
-                match checked_mul(initial_available, contribution) {
-                    Ok(prod) => (prod / campaign.total_raised).min(available),
+            let payout =
+                match compute_campaign_refund_payout(&campaign, contribution, total_refunded) {
+                    Ok(p) => p,
                     Err(_) => continue,
-                }
-            };
+                };
             if payout <= 0 {
                 continue;
             }
+            env.storage().persistent().set(&claim_key, &true);
 
             token_client.transfer(&env.current_contract_address(), &investor, &payout);
             total_refunded = checked_add(total_refunded, payout)?;
@@ -2978,6 +2933,23 @@ fn campaign_available_pool(campaign: &Campaign, total_refunded: i128) -> Result<
         return Ok(0);
     }
     Ok(available)
+}
+
+fn compute_campaign_refund_payout(
+    campaign: &Campaign,
+    contribution: i128,
+    total_refunded: i128,
+) -> Result<i128, EscrowError> {
+    let available = campaign_available_pool(campaign, total_refunded)?;
+    if available <= 0 {
+        return Ok(0);
+    }
+    if campaign.tranche_released <= 0 {
+        return Ok(contribution.min(available));
+    }
+    let base_pool = campaign_available_pool(campaign, 0)?;
+    let share = checked_mul(base_pool, contribution)? / campaign.total_raised;
+    Ok(share.min(available))
 }
 
 /// Issue #1279: bounded confirmed-volume read. The value is maintained

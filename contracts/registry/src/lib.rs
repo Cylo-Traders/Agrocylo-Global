@@ -32,7 +32,10 @@ pub enum RegistryError {
     ContractPaused = 13,
     AlreadyPaused = 14,
     NotPaused = 15,
+    ProvenanceLinkLimitReached = 16,
 }
+
+const MAX_PROVENANCE_LINKS: u32 = 50;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -77,7 +80,7 @@ pub struct BatchRecord {
     pub crop: String,
     pub harvest_date: u64,
     pub quantity: i128,
-    pub linked_order_ids: Vec<u64>,
+    pub linked_order_count: u32,
 }
 
 #[contracttype]
@@ -101,8 +104,12 @@ pub enum DataKey {
     /// Marks that `order_id` has already been linked to `batch_id`, guarding
     /// against a duplicate `link_batch_to_order` call.
     BatchOrderLink(u64, u64),
-    /// Batch ids linked to a given order, for `get_batch_history`.
-    OrderBatch(u64),
+    /// Bounded indexed storage for batch -> orders provenance links.
+    BatchOrderCount(u64),
+    BatchOrderAt(u64, u32),
+    /// Bounded indexed storage for order -> batches provenance links.
+    OrderBatchCount(u64),
+    OrderBatchAt(u64, u32),
     /// On-chain storage layout version (Issue #757).
     SchemaVersion,
     /// Governance contract authorized for governance-gated actions (Issue #757).
@@ -116,7 +123,7 @@ pub enum DataKey {
 /// Current on-chain storage layout version (Issue #757). Bump when a stored
 /// `#[contracttype]` gains/loses/reshapes a field, and extend `migrate` to
 /// translate existing entries — see `docs/CONTRACT_UPGRADES.md`.
-const CURRENT_SCHEMA_VERSION: u32 = 1;
+const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 // NOTE: registry persistent entries (Farmer/Campaign/Batch/Reputation) are not
 // currently TTL-extended on write — tracked separately. The unused
@@ -748,7 +755,7 @@ impl RegistryContract {
             crop,
             harvest_date,
             quantity,
-            linked_order_ids: Vec::new(&env),
+            linked_order_count: 0,
         };
 
         env.storage()
@@ -785,27 +792,34 @@ impl RegistryContract {
             .get(&DataKey::Batch(batch_id))
             .ok_or(RegistryError::BatchNotFound)?;
 
+        let persistent = env.storage().persistent();
         let link_key = DataKey::BatchOrderLink(batch_id, order_id);
-        if env.storage().persistent().has(&link_key) {
+        if persistent.has(&link_key) {
             return Err(RegistryError::OrderBatchLinkExists);
         }
 
-        batch.linked_order_ids.push_back(order_id);
-        env.storage()
-            .persistent()
-            .set(&DataKey::Batch(batch_id), &batch);
-        env.storage().persistent().set(&link_key, &true);
+        let batch_order_count: u32 = persistent
+            .get(&DataKey::BatchOrderCount(batch_id))
+            .unwrap_or(0);
+        if batch_order_count >= MAX_PROVENANCE_LINKS {
+            return Err(RegistryError::ProvenanceLinkLimitReached);
+        }
 
-        let order_batch_key = DataKey::OrderBatch(order_id);
-        let mut order_batches: Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&order_batch_key)
-            .unwrap_or_else(|| Vec::new(&env));
-        order_batches.push_back(batch_id);
-        env.storage()
-            .persistent()
-            .set(&order_batch_key, &order_batches);
+        let order_batch_count: u32 = persistent
+            .get(&DataKey::OrderBatchCount(order_id))
+            .unwrap_or(0);
+        if order_batch_count >= MAX_PROVENANCE_LINKS {
+            return Err(RegistryError::ProvenanceLinkLimitReached);
+        }
+
+        persistent.set(&link_key, &true);
+        persistent.set(&DataKey::BatchOrderAt(batch_id, batch_order_count), &order_id);
+        persistent.set(&DataKey::BatchOrderCount(batch_id), &(batch_order_count + 1));
+        persistent.set(&DataKey::OrderBatchAt(order_id, order_batch_count), &batch_id);
+        persistent.set(&DataKey::OrderBatchCount(order_id), &(order_batch_count + 1));
+
+        batch.linked_order_count = batch_order_count + 1;
+        persistent.set(&DataKey::Batch(batch_id), &batch);
 
         env.events().publish(
             (symbol_short!("batch"), symbol_short!("linked")),
@@ -821,21 +835,69 @@ impl RegistryContract {
     }
 
     pub fn get_batch_history(env: Env, order_id: u64) -> Result<Vec<BatchRecord>, RegistryError> {
+        Self::get_batch_history_page(env, order_id, 0, MAX_PROVENANCE_LINKS)
+    }
+
+    pub fn get_batch_history_page(
+        env: Env,
+        order_id: u64,
+        start: u32,
+        limit: u32,
+    ) -> Result<Vec<BatchRecord>, RegistryError> {
         require_initialized(&env)?;
-        let batch_ids: Vec<u64> = env
+        if limit > MAX_PROVENANCE_LINKS {
+            return Err(RegistryError::InvalidFarmerAddress);
+        }
+        let count: u32 = env
             .storage()
             .persistent()
-            .get(&DataKey::OrderBatch(order_id))
-            .unwrap_or_else(|| Vec::new(&env));
-
+            .get(&DataKey::OrderBatchCount(order_id))
+            .unwrap_or(0);
+        let end = start.saturating_add(limit).min(count);
         let mut result = Vec::new(&env);
-        for id in batch_ids.iter() {
+        for i in start..end {
+            let Some(batch_id) = env
+                .storage()
+                .persistent()
+                .get::<_, u64>(&DataKey::OrderBatchAt(order_id, i))
+            else {
+                continue;
+            };
             if let Some(batch) = env
                 .storage()
                 .persistent()
-                .get::<_, BatchRecord>(&DataKey::Batch(id))
+                .get::<_, BatchRecord>(&DataKey::Batch(batch_id))
             {
                 result.push_back(batch);
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn get_batch_orders(
+        env: Env,
+        batch_id: u64,
+        start: u32,
+        limit: u32,
+    ) -> Result<Vec<u64>, RegistryError> {
+        require_initialized(&env)?;
+        if limit > MAX_PROVENANCE_LINKS {
+            return Err(RegistryError::InvalidFarmerAddress);
+        }
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::BatchOrderCount(batch_id))
+            .unwrap_or(0);
+        let end = start.saturating_add(limit).min(count);
+        let mut result = Vec::new(&env);
+        for i in start..end {
+            if let Some(order_id) = env
+                .storage()
+                .persistent()
+                .get::<_, u64>(&DataKey::BatchOrderAt(batch_id, i))
+            {
+                result.push_back(order_id);
             }
         }
         Ok(result)

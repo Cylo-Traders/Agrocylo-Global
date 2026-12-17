@@ -3284,6 +3284,7 @@ fn test_advance_milestone_rejects_no_config() {
         .client
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
+    t.client.start_production(&t.farmer, &id);
 
     let err = t
         .client
@@ -4889,4 +4890,57 @@ fn test_1286_active_campaign_limit_released_on_terminal() {
     let deadline2 = t.env.ledger().timestamp() + 7 * 24 * 3600;
     let id2 = t.client.create_campaign(&t.farmer, &t.token_id, &10_000, &deadline2);
     assert!(id2 > id);
+}
+
+#[test]
+fn test_advance_milestone_rejects_before_production_started() {
+    let t = setup();
+    let id = t
+        .client
+        .create_campaign(&t.farmer, &t.token_id, &10_000, &future_deadline(&t));
+    t.client.invest(&t.investor1, &id, &10_000);
+
+    let mut configs = Vec::new(&t.env);
+    configs.push_back(MilestoneConfig {
+        milestone: Milestone::Planted,
+        release_bps: 1_000,
+    });
+    t.client.set_milestone_configs(&t.admin, &id, &configs);
+
+    let farmer_before = balance(&t, &t.farmer);
+    let err = t
+        .client
+        .try_advance_milestone(&t.admin, &t.attester, &id)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, EscrowError::CampaignNotInProduction);
+    assert_eq!(balance(&t, &t.farmer), farmer_before);
+    assert_eq!(t.client.get_campaign(&id).current_milestone, 0);
+
+    t.client.start_production(&t.farmer, &id);
+    t.client.advance_milestone(&t.admin, &t.attester, &id);
+    assert_eq!(t.client.get_campaign(&id).current_milestone, 1);
+}
+
+#[test]
+fn test_refundable_amount_matches_refund_after_prior_investor_claims() {
+    let t = setup();
+    let id = t
+        .client
+        .create_campaign(&t.farmer, &t.token_id, &10_000, &future_deadline(&t));
+    t.client.invest(&t.investor1, &id, &6_000);
+    t.client.invest(&t.investor2, &id, &4_000);
+    t.client.start_production(&t.farmer, &id); // releases 3_000; pool remaining = 7_000
+    t.client.mark_campaign_failed(&t.admin, &id);
+
+    assert_eq!(t.client.refundable_amount(&t.investor1, &id), 4_200);
+    assert_eq!(t.client.refundable_amount(&t.investor2, &id), 2_800);
+
+    let claimed1 = t.client.refund(&t.investor1, &id);
+    assert_eq!(claimed1, 4_200);
+
+    let view2 = t.client.refundable_amount(&t.investor2, &id);
+    assert_eq!(view2, 2_800);
+    let claimed2 = t.client.refund(&t.investor2, &id);
+    assert_eq!(claimed2, view2);
 }
