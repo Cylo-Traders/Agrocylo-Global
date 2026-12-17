@@ -51,6 +51,72 @@ describe('location validation (#1136)', () => {
     await expect(getFarmerLocations({ lat: '6', lng: '3', radius: '10' })).resolves.toBeDefined();
     await expect(getFarmerLocations({})).resolves.toBeDefined();
   });
+
+  it('defaults to public FARMER/SELLER profiles and excludes buyers and private rows (#1513)', async () => {
+    vi.mocked(prisma.location.findMany).mockResolvedValue([
+      {
+        walletAddress: 'gfarmer1',
+        lat: 6.5,
+        lng: 3.3,
+        city: 'Lagos',
+        country: 'NG',
+        is_public: true,
+        profile: { name: 'Ada Farm', role: 'FARMER', avatar_url: null, bio: null },
+      },
+      {
+        walletAddress: 'gseller1',
+        lat: 7.4,
+        lng: 3.9,
+        city: 'Ibadan',
+        country: 'NG',
+        is_public: true,
+        profile: { name: 'Bola Market', role: 'SELLER', avatar_url: null, bio: null },
+      },
+      {
+        walletAddress: 'gbuyer1',
+        lat: 9.0,
+        lng: 7.4,
+        city: 'Abuja',
+        country: 'NG',
+        is_public: true,
+        profile: { name: 'Buyer One', role: 'BUYER', avatar_url: null, bio: null },
+      },
+      {
+        walletAddress: 'gprivate1',
+        lat: 8.5,
+        lng: 4.5,
+        city: 'Ilorin',
+        country: 'NG',
+        is_public: false,
+        profile: { name: 'Hidden Farm', role: 'FARMER', avatar_url: null, bio: null },
+      },
+    ] as never);
+
+    const res = await getFarmerLocations({});
+
+    expect(prisma.location.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          is_public: true,
+          profile: { role: { in: ['FARMER', 'farmer', 'SELLER', 'seller'] } },
+        }),
+      })
+    );
+    expect(res.farmers.map((f) => f.wallet_address)).toEqual(['gfarmer1', 'gseller1']);
+  });
+
+  it('accepts explicit role=FARMER or role=SELLER and rejects role=BUYER (#1513)', async () => {
+    await expect(getFarmerLocations({ role: 'BUYER' })).rejects.toThrow(bad);
+    await expect(getFarmerLocations({ role: 'farmer' })).resolves.toBeDefined();
+    expect(prisma.location.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          is_public: true,
+          profile: { role: { in: ['FARMER', 'farmer'] } },
+        }),
+      })
+    );
+  });
 });
 
 describe('location pagination (#1518)', () => {

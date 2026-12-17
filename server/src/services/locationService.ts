@@ -74,12 +74,19 @@ const createLocationSchema = optionalLocationFields
     };
   });
 
+export const FARMER_DIRECTORY_ROLES = ['FARMER', 'SELLER'] as const;
+
 const proximitySchema = z
   .object({
     lat: z.coerce.number().min(-90).max(90).optional(),
     lng: z.coerce.number().min(-180).max(180).optional(),
     radius: z.coerce.number().positive().optional(),
-    role: z.string().trim().optional(),
+    role: z
+      .string()
+      .trim()
+      .transform((value) => value.toUpperCase())
+      .pipe(z.enum(FARMER_DIRECTORY_ROLES))
+      .optional(),
     page: z.coerce.number().int().positive().default(1),
     limit: z.coerce.number().int().positive().max(100).default(20),
   })
@@ -100,6 +107,10 @@ function haversine(lat1: number, lng1: number, lat2: number, lng2: number): numb
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+/**
+ * Returns public directory locations for eligible farmer/seller profiles (`FARMER` or `SELLER`).
+ * Rejects non-farmer discovery roles (such as `BUYER` or `ADMIN`) with 400 Bad Request (#1513).
+ */
 export async function getFarmerLocations(query: unknown) {
   const parsed = proximitySchema.safeParse(query);
   if (!parsed.success)
@@ -111,12 +122,13 @@ export async function getFarmerLocations(query: unknown) {
     );
   const { lat, lng, radius, role, page, limit } = parsed.data;
   const skip = (page - 1) * limit;
-  const hasRadius = lat !== undefined && lng !== undefined && radius !== undefined;
+  const allowedRoles: readonly string[] = role ? [role] : FARMER_DIRECTORY_ROLES;
+  const prismaRoles = allowedRoles.flatMap((r) => [r, r.toLowerCase()]);
 
-  const whereClause: any = { is_public: true };
-  if (role) {
-    whereClause.profile = { role };
-  }
+  const whereClause: any = {
+    is_public: true,
+    profile: { role: { in: prismaRoles } },
+  };
 
   const includeProfile = {
     profile: { select: { name: true, role: true, avatar_url: true, bio: true } },
@@ -163,18 +175,17 @@ export async function getFarmerLocations(query: unknown) {
       orderBy: deterministicOrder,
     });
 
-    const withinRadius = candidates
-      .map((row) => ({
-        row,
-        distance: haversine(lat, lng, row.lat, row.lng),
-      }))
-      .filter((entry) => entry.distance <= radius)
-      .sort((a, b) => {
-        if (a.distance !== b.distance) return a.distance - b.distance;
-        const wa = String((a.row as any).walletAddress ?? (a.row as any).wallet_address ?? '');
-        const wb = String((b.row as any).walletAddress ?? (b.row as any).wallet_address ?? '');
-        return wa.localeCompare(wb);
-      });
+  // Defensive enforcement for private rows or non-farmer roles returned by mocks/unindexed sources.
+  locations = locations.filter((l) => {
+    if (l.is_public === false) return false;
+    const profileRole = l.profile?.role?.trim().toUpperCase();
+    return Boolean(profileRole && allowedRoles.includes(profileRole));
+  });
+
+  // Apply precise haversine filtering for locations within bounding box
+  if (lat !== undefined && lng !== undefined && radius !== undefined) {
+    locations = locations.filter((l) => haversine(lat, lng, l.lat, l.lng) <= radius);
+  }
 
     total = withinRadius.length;
     pagedRows = withinRadius.slice(skip, skip + limit).map(({ row, distance }) => ({
