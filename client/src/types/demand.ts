@@ -25,14 +25,22 @@ export interface BuyerIntent {
   is_recurring?: boolean;
 }
 
+export interface DemandUnitBucket {
+  unit: ProductUnit | string;
+  total_volume: string; // numeric as string
+  category_breakdown: Record<string, string>;
+}
+
 export interface DemandVolume {
   total_volume: string; // numeric as string
-  unit: ProductUnit;
-  category_breakdown: Record<ProductCategory, string>;
+  unit: ProductUnit | string;
+  category_breakdown: Record<string, string>;
+  totals_by_unit?: DemandUnitBucket[];
+  has_mixed_units?: boolean;
   /** Percentage change vs previous period (positive = growth) */
   growth_pct?: number;
   /** Per-category growth percentages */
-  category_growth?: Partial<Record<ProductCategory, number>>;
+  category_growth?: Partial<Record<ProductCategory | "Uncategorized", number>>;
 }
 
 export interface DemandTrendPoint {

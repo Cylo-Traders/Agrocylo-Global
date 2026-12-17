@@ -2,7 +2,15 @@ import { rpc, scValToNative } from '@stellar/stellar-sdk';
 import logger from '../config/logger.js';
 import { config } from '../config/index.js';
 import { prisma } from '../config/database.js';
-import { NotificationService } from './notificationService.js';
+import {
+  NotificationService,
+  type EscrowEventPayload,
+  type NotificationPayload,
+} from './notificationService.js';
+import type {
+  PersistNotificationJobData,
+  RetryEscrowNotificationJobData,
+} from '../queues/job-types.js';
 import { wsManager } from './wsManager.js';
 import type { RawRpcEvent } from '../types/rawRpcEvent.js';
 import { BlockchainEventIngestionService } from './events/blockchainEventIngestionService.js';
@@ -30,6 +38,53 @@ const CHECKPOINT_SERVICE_NAME = 'contract-watcher';
 export const MAX_LEDGER_SPAN = 100;
 /** Upper bound on getEvents pages per poll; checkpoint only advances once drained. */
 export const MAX_PAGES_PER_POLL = 50;
+
+const NOTIFICATION_RETRY_OPTIONS = {
+  attempts: 5,
+  backoff: { type: 'exponential', delay: 2000 },
+} as const;
+
+async function enqueueNotificationRetry(
+  jobName: 'persist-notification' | 'retry-escrow-notification',
+  data: PersistNotificationJobData | RetryEscrowNotificationJobData,
+  error: unknown
+): Promise<void> {
+  const errMsg = error instanceof Error ? error.message : String(error);
+  logger.warn('[ContractWatcher] Notification persistence failed; scheduling retry', {
+    jobName,
+    error: errMsg,
+    sourceEventId: data.sourceEventId,
+  });
+  try {
+    const { getNotificationsQueue } = await import('../queues/queues.js');
+    const queue = getNotificationsQueue();
+    const jobId = data.sourceEventId ? `${jobName}:${data.sourceEventId}` : undefined;
+    await queue.add(jobName, data, { ...NOTIFICATION_RETRY_OPTIONS, jobId });
+  } catch (queueErr) {
+    logger.error('[ContractWatcher] Failed to enqueue notification retry', {
+      jobName,
+      error: queueErr instanceof Error ? queueErr.message : String(queueErr),
+      originalError: errMsg,
+    });
+    captureAlert('notification_retry_enqueue_failed', `Failed to enqueue ${jobName} retry`, {
+      jobName,
+      error: errMsg,
+      sourceEventId: data.sourceEventId,
+    });
+  }
+}
+
+function dispatchNotification(payload: NotificationPayload, sourceEventId?: string): void {
+  Promise.resolve(NotificationService.notify(payload)).catch((err) =>
+    enqueueNotificationRetry('persist-notification', { ...payload, sourceEventId }, err)
+  );
+}
+
+function dispatchEscrowNotification(payload: EscrowEventPayload, sourceEventId?: string): void {
+  Promise.resolve(NotificationService.notifyFromEscrowEvent(payload)).catch((err) =>
+    enqueueNotificationRetry('retry-escrow-notification', { ...payload, sourceEventId }, err)
+  );
+}
 
 /**
  * Extracts the entity, action and decoded data array from a raw RPC event.
@@ -344,14 +399,17 @@ export function dispatchEvent(
       const amount = String(data[3] ?? '');
       const token = String(data[4] ?? '');
 
-      void NotificationService.notifyFromEscrowEvent({
-        action: 'created',
-        buyerAddress: buyer,
-        farmerAddress: farmer,
-        orderId,
-        amount,
-        token,
-      });
+      dispatchEscrowNotification(
+        {
+          action: 'created',
+          buyerAddress: buyer,
+          farmerAddress: farmer,
+          orderId,
+          amount,
+          token,
+        },
+        `escrow:created:${ledger}:${orderId}`
+      );
 
       wsManager.broadcastAuthenticated('order:created', { orderId, buyer, farmer, amount, token });
       break;
@@ -369,12 +427,15 @@ export function dispatchEvent(
       const buyer = String(data[1] ?? '');
       const farmer = String(data[2] ?? '');
 
-      void NotificationService.notifyFromEscrowEvent({
-        action: 'confirmed',
-        buyerAddress: buyer,
-        farmerAddress: farmer,
-        orderId,
-      });
+      dispatchEscrowNotification(
+        {
+          action: 'confirmed',
+          buyerAddress: buyer,
+          farmerAddress: farmer,
+          orderId,
+        },
+        `escrow:confirmed:${ledger}:${orderId}`
+      );
 
       wsManager.broadcastAuthenticated('order:confirmed', { orderId, buyer, farmer });
       break;
@@ -383,11 +444,14 @@ export function dispatchEvent(
     case 'order.refunded': {
       const buyer = String(data[1] ?? '');
 
-      void NotificationService.notifyFromEscrowEvent({
-        action: 'refunded',
-        buyerAddress: buyer,
-        orderId,
-      });
+      dispatchEscrowNotification(
+        {
+          action: 'refunded',
+          buyerAddress: buyer,
+          orderId,
+        },
+        `escrow:refunded:${ledger}:${orderId}`
+      );
 
       wsManager.broadcastAuthenticated('order:refunded', { orderId, buyer });
       break;
@@ -396,20 +460,24 @@ export function dispatchEvent(
     case 'order.cancelled': {
       const buyer = String(data[1] ?? '');
       // Use REFUNDED notification as closest; template exists, but also emit WS
-      void NotificationService.notifyFromEscrowEvent({
-        action: 'refunded',
-        buyerAddress: buyer,
-        orderId,
-      });
-      // Additional explicit cancellation notification if template available
-      try {
-        void (NotificationService as any).notify?.({
-          walletAddress: buyer,
-          type: 'order_cancelled',
+      dispatchEscrowNotification(
+        {
+          action: 'refunded',
+          buyerAddress: buyer,
           orderId,
-        });
-      } catch {
-        /* ignore */
+        },
+        `escrow:cancelled:${ledger}:${orderId}`
+      );
+      // Additional explicit cancellation notification if template available
+      if (buyer && typeof (NotificationService as any).notify === 'function') {
+        dispatchNotification(
+          {
+            walletAddress: buyer,
+            type: 'order_cancelled' as any,
+            orderId,
+          },
+          `order_cancelled:${ledger}:${orderId}:${buyer}`
+        );
       }
       wsManager.broadcastAuthenticated('order:cancelled', { orderId, buyer });
       wsManager.broadcastAuthenticated('order:status_changed', {
@@ -427,23 +495,32 @@ export function dispatchEvent(
       const buyer = openedBy || String(data[0] ?? '');
       // Notify both participants
       if (buyer)
-        void NotificationService.notify({
-          walletAddress: buyer,
-          type: 'order_disputed' as any,
-          orderId,
-        }).catch(() => {});
+        dispatchNotification(
+          {
+            walletAddress: buyer,
+            type: 'order_disputed' as any,
+            orderId,
+          },
+          `order_disputed:${ledger}:${orderId}:${buyer}`
+        );
       if (farmer && farmer !== buyer)
-        void NotificationService.notify({
-          walletAddress: farmer,
-          type: 'order_disputed' as any,
+        dispatchNotification(
+          {
+            walletAddress: farmer,
+            type: 'order_disputed' as any,
+            orderId,
+          },
+          `order_disputed:${ledger}:${orderId}:${farmer}`
+        );
+      dispatchEscrowNotification(
+        {
+          action: 'disputed' as any,
+          buyerAddress: buyer,
+          farmerAddress: farmer,
           orderId,
-        }).catch(() => {});
-      void NotificationService.notifyFromEscrowEvent({
-        action: 'disputed' as any,
-        buyerAddress: buyer,
-        farmerAddress: farmer,
-        orderId,
-      }).catch(() => {});
+        },
+        `escrow:disputed:${ledger}:${orderId}`
+      );
       wsManager.broadcastAuthenticated('order:disputed', { orderId, openedBy, farmer, ledger });
       wsManager.broadcastAuthenticated('order:status_changed', {
         orderId,
@@ -459,17 +536,23 @@ export function dispatchEvent(
       const farmer = String(data[3] ?? buyer);
       // Notify both
       if (buyer)
-        void NotificationService.notify({
-          walletAddress: buyer,
-          type: 'dispute_resolved' as any,
-          orderId,
-        }).catch(() => {});
+        dispatchNotification(
+          {
+            walletAddress: buyer,
+            type: 'dispute_resolved' as any,
+            orderId,
+          },
+          `dispute_resolved:${ledger}:${orderId}:${buyer}`
+        );
       if (farmer && farmer !== buyer)
-        void NotificationService.notify({
-          walletAddress: farmer,
-          type: 'dispute_resolved' as any,
-          orderId,
-        }).catch(() => {});
+        dispatchNotification(
+          {
+            walletAddress: farmer,
+            type: 'dispute_resolved' as any,
+            orderId,
+          },
+          `dispute_resolved:${ledger}:${orderId}:${farmer}`
+        );
       wsManager.broadcastAuthenticated('order:resolved', {
         orderId,
         resolution,
@@ -500,13 +583,16 @@ export function dispatchEvent(
         ledger,
       });
       if (farmer)
-        void NotificationService.notify({
-          walletAddress: farmer,
-          type: 'split_created' as any,
-          orderId,
-          amount: totalAmount,
-          token,
-        }).catch(() => {});
+        dispatchNotification(
+          {
+            walletAddress: farmer,
+            type: 'split_created' as any,
+            orderId,
+            amount: totalAmount,
+            token,
+          },
+          `split_created:${ledger}:${orderId}:${farmer}`
+        );
       break;
     }
     case 'split.active': {
@@ -541,11 +627,14 @@ export function dispatchEvent(
       const caller = String(data[1] ?? '');
       wsManager.broadcastAuthenticated('split:disputed', { orderId, caller, ledger });
       if (caller)
-        void NotificationService.notify({
-          walletAddress: caller,
-          type: 'order_disputed' as any,
-          orderId,
-        }).catch(() => {});
+        dispatchNotification(
+          {
+            walletAddress: caller,
+            type: 'order_disputed' as any,
+            orderId,
+          },
+          `split_disputed:${ledger}:${orderId}:${caller}`
+        );
       break;
     }
     case 'split.resolved': {
@@ -555,17 +644,23 @@ export function dispatchEvent(
         const buyer = String(data[2] ?? '');
         const farmer = String(data[3] ?? '');
         if (buyer)
-          void NotificationService.notify({
-            walletAddress: buyer,
-            type: 'dispute_resolved' as any,
-            orderId,
-          }).catch(() => {});
+          dispatchNotification(
+            {
+              walletAddress: buyer,
+              type: 'dispute_resolved' as any,
+              orderId,
+            },
+            `split_resolved:${ledger}:${orderId}:${buyer}`
+          );
         if (farmer)
-          void NotificationService.notify({
-            walletAddress: farmer,
-            type: 'dispute_resolved' as any,
-            orderId,
-          }).catch(() => {});
+          dispatchNotification(
+            {
+              walletAddress: farmer,
+              type: 'dispute_resolved' as any,
+              orderId,
+            },
+            `split_resolved:${ledger}:${orderId}:${farmer}`
+          );
       }
       break;
     }
@@ -609,11 +704,14 @@ export function dispatchEvent(
       wsManager.broadcastAuthenticated('order:splitdsp', { orderId, caller, ledger });
       wsManager.broadcastAuthenticated('split:disputed', { orderId, caller, ledger });
       if (caller)
-        void NotificationService.notify({
-          walletAddress: caller,
-          type: 'order_disputed' as any,
-          orderId,
-        }).catch(() => {});
+        dispatchNotification(
+          {
+            walletAddress: caller,
+            type: 'order_disputed' as any,
+            orderId,
+          },
+          `splitdsp:${ledger}:${orderId}:${caller}`
+        );
       break;
     }
     case 'order.splitres': {
