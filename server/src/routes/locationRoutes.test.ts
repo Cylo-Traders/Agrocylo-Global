@@ -96,3 +96,42 @@ describe('GET /locations/me (#1137)', () => {
     expect(res.headers['content-type']).toContain('application/problem+json');
   });
 });
+
+describe('GET /locations/farmers role restriction (#1513)', () => {
+  it('returns only public farmer/seller rows and excludes buyer/private rows', async () => {
+    vi.mocked(prisma.location.findMany).mockResolvedValue([
+      {
+        walletAddress: 'gfarmer',
+        lat: 6.5,
+        lng: 3.3,
+        is_public: true,
+        profile: { name: 'Okeke Farms', role: 'FARMER', avatar_url: null, bio: null },
+      },
+      {
+        walletAddress: 'gbuyer',
+        lat: 6.6,
+        lng: 3.4,
+        is_public: true,
+        profile: { name: 'Chidi Buyer', role: 'BUYER', avatar_url: null, bio: null },
+      },
+      {
+        walletAddress: 'ghidden',
+        lat: 6.7,
+        lng: 3.5,
+        is_public: false,
+        profile: { name: 'Secret Farm', role: 'FARMER', avatar_url: null, bio: null },
+      },
+    ] as never);
+
+    const res = await request(app).get('/locations/farmers');
+    expect(res.status).toBe(200);
+    expect(res.body.farmers).toHaveLength(1);
+    expect(res.body.farmers[0].wallet_address).toBe('gfarmer');
+  });
+
+  it('rejects unsupported role filter (e.g. BUYER) with 400 Problem+JSON', async () => {
+    const res = await request(app).get('/locations/farmers?role=BUYER');
+    expect(res.status).toBe(400);
+    expect(res.headers['content-type']).toContain('application/problem+json');
+  });
+});

@@ -53,6 +53,7 @@ type CartItemRow = {
   farmer_wallet: string;
   farmer_name: string;
   is_available: boolean;
+  stock_quantity: string | null;
 };
 
 type Tx = Prisma.TransactionClient;
@@ -195,6 +196,7 @@ async function fetchCartRows(
     farmer_wallet: item.farmerWallet,
     farmer_name: item.product.farmer.name ?? '',
     is_available: item.product.isAvailable,
+    stock_quantity: item.product.stockQuantity != null ? item.product.stockQuantity.toString() : null,
   }));
 }
 
@@ -234,10 +236,30 @@ export async function addItem(
         pricePerUnit: true,
         currency: true,
         isAvailable: true,
+        stockQuantity: true,
       },
     });
     if (!product) throw new ApiError(404, 'Not Found', 'Product not found');
     if (!product.isAvailable) throw new ApiError(409, 'Conflict', 'Product is not available');
+
+    if (product.stockQuantity != null) {
+      const stockMinor = toMinorUnits(product.stockQuantity.toString());
+      const existingItem = tx.cartItem.findUnique
+        ? await tx.cartItem.findUnique({
+            where: { cartId_productId: { cartId, productId } },
+            select: { quantity: true },
+          })
+        : null;
+      const existingMinor = existingItem ? toMinorUnits(existingItem.quantity.toString()) : 0n;
+      const nextMinor = existingMinor + toMinorUnits(quantity);
+      if (nextMinor > stockMinor) {
+        throw new ApiError(
+          409,
+          'Conflict',
+          'Insufficient stock available for requested quantity'
+        );
+      }
+    }
 
     await tx.cartItem.upsert({
       where: { cartId_productId: { cartId, productId } },
@@ -263,23 +285,36 @@ export async function addItem(
 export async function updateItemQuantity(buyerWallet: string, itemId: string, quantity: string) {
   const validated = validateQuantity(quantity);
   return prisma.$transaction(async (tx) => {
+    const existing = await tx.cartItem.findFirst({
+      where: { id: itemId, cart: { buyerWallet } },
+      select: {
+        cartId: true,
+        cart: { select: { status: true } },
+        product: { select: { isAvailable: true, stockQuantity: true } },
+      },
+    });
+    if (!existing) throw new ApiError(404, 'Not Found', 'Cart item not found');
+    if (existing.cart.status !== 'active') {
+      throw new ApiError(409, 'Conflict', 'Cart is checked out and read-only');
+    }
+    if (existing.product && !existing.product.isAvailable) {
+      throw new ApiError(409, 'Conflict', 'Product is not available');
+    }
+    if (
+      existing.product?.stockQuantity != null &&
+      toMinorUnits(validated) > toMinorUnits(existing.product.stockQuantity.toString())
+    ) {
+      throw new ApiError(409, 'Conflict', 'Insufficient stock available for requested quantity');
+    }
+
     const updated = await tx.cartItem.updateMany({
       where: { id: itemId, cart: { buyerWallet, status: 'active' } },
       data: { quantity: new Prisma.Decimal(validated) },
     });
     if (updated.count === 0) {
-      const owner = await tx.cartItem.findFirst({
-        where: { id: itemId, cart: { buyerWallet } },
-        select: { cart: { select: { status: true } } },
-      });
-      if (!owner) throw new ApiError(404, 'Not Found', 'Cart item not found');
       throw new ApiError(409, 'Conflict', 'Cart is checked out and read-only');
     }
-    const ownerRow = await tx.cartItem.findFirst({
-      where: { id: itemId, cart: { buyerWallet } },
-      select: { cartId: true },
-    });
-    const cartId = ownerRow!.cartId;
+    const cartId = existing.cartId;
     const rows = await fetchCartRows(cartId, tx);
     const result = { cart_id: cartId, groups: groupRows(rows) };
     emitCartEvent(buyerWallet, result);
@@ -345,6 +380,27 @@ export async function checkout(buyerWallet: string) {
         'Conflict',
         `Unavailable items in cart: ${unavailable.map((x) => x.product_name).join(', ')}`
       );
+    }
+
+    for (const row of rows) {
+      if (row.stock_quantity === null) continue;
+      if (toMinorUnits(row.quantity) > toMinorUnits(row.stock_quantity)) {
+        throw new ApiError(409, 'Conflict', `Insufficient stock for ${row.product_name}`);
+      }
+      const decrementAmount = new Prisma.Decimal(row.quantity);
+      const stockUpdate = await tx.product.updateMany({
+        where: {
+          id: row.product_id,
+          isAvailable: true,
+          stockQuantity: { gte: decrementAmount },
+        },
+        data: {
+          stockQuantity: { decrement: decrementAmount },
+        },
+      });
+      if (stockUpdate.count === 0) {
+        throw new ApiError(409, 'Conflict', `Insufficient stock for ${row.product_name}`);
+      }
     }
 
     const grouped = groupRows(rows);
