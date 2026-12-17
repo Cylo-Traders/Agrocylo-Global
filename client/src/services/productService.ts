@@ -51,23 +51,113 @@ function demoProducts(): Product[] {
       created_at: now,
       updated_at: now,
     },
+    {
+      id: "demo-rice",
+      farmer_wallet: "GDEMOFARMER200000000000000000000000000000000000000000",
+      name: "Parboiled Rice",
+      category: "Grains",
+      price_per_unit: "25.00",
+      currency: "USDC",
+      unit: "bag",
+      stock_quantity: 0,
+      description: "Out-of-stock demo listing for filter coverage.",
+      location: "Abuja, NG",
+      delivery_window: "5-7 days",
+      is_available: false,
+      image_url: null,
+      created_at: now,
+      updated_at: now,
+    },
   ];
 }
 
 function filterDemoProducts(params: ListProductsParams) {
   let items = demoProducts();
-  if (params.category) items = items.filter((p) => p.category === params.category);
+
+  if (!params.includeUnavailable) {
+    items = items.filter((p) => p.is_available);
+  }
+  if (params.farmer) {
+    const farmer = params.farmer.toLowerCase();
+    items = items.filter((p) => p.farmer_wallet.toLowerCase() === farmer);
+  }
+  if (params.category) {
+    items = items.filter((p) => p.category === params.category);
+  }
+  if (params.categories?.length) {
+    const set = new Set(params.categories);
+    items = items.filter((p) => p.category !== null && set.has(p.category));
+  }
   if (params.search) {
     const q = params.search.toLowerCase();
-    items = items.filter((p) => p.name.toLowerCase().includes(q));
+    items = items.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        (p.description ?? "").toLowerCase().includes(q) ||
+        (p.category ?? "").toLowerCase().includes(q),
+    );
   }
-  if (params.priceMin !== undefined) items = items.filter((p) => Number(p.price_per_unit) >= params.priceMin!);
-  if (params.priceMax !== undefined) items = items.filter((p) => Number(p.price_per_unit) <= params.priceMax!);
-  if (params.sort === "price-asc") items = [...items].sort((a, b) => Number(a.price_per_unit) - Number(b.price_per_unit));
-  if (params.sort === "price-desc") items = [...items].sort((a, b) => Number(b.price_per_unit) - Number(a.price_per_unit));
-  const page = params.page ?? 1;
-  const pageSize = params.pageSize ?? 24;
-  return { page, page_size: pageSize, total: items.length, items };
+  if (params.location) {
+    const loc = params.location.toLowerCase();
+    items = items.filter((p) => p.location.toLowerCase().includes(loc));
+  }
+  if (params.priceMin !== undefined) {
+    items = items.filter((p) => Number(p.price_per_unit) >= params.priceMin!);
+  }
+  if (params.priceMax !== undefined) {
+    items = items.filter((p) => Number(p.price_per_unit) <= params.priceMax!);
+  }
+  if (params.inStockOnly) {
+    items = items.filter((p) => Number(p.stock_quantity ?? 0) > 0);
+  }
+  if (params.stockMin !== undefined) {
+    items = items.filter((p) => Number(p.stock_quantity ?? 0) >= params.stockMin!);
+  }
+  if (params.maxAgeDays !== undefined) {
+    const cutoff = Date.now() - params.maxAgeDays * 24 * 60 * 60 * 1000;
+    items = items.filter((p) => {
+      const ts = p.created_at ? new Date(p.created_at).getTime() : Date.now();
+      return ts >= cutoff;
+    });
+  }
+  if (params.ratingMin !== undefined) {
+    // Demo fixtures do not carry ratings; apply filter explicitly (no unrated item qualifies).
+    items = [];
+  }
+
+  switch (params.sort) {
+    case "price-asc":
+      items = [...items].sort((a, b) => Number(a.price_per_unit) - Number(b.price_per_unit));
+      break;
+    case "price-desc":
+      items = [...items].sort((a, b) => Number(b.price_per_unit) - Number(a.price_per_unit));
+      break;
+    case "newest":
+    case undefined:
+      items = [...items].sort(
+        (a, b) =>
+          new Date(b.created_at ?? 0).getTime() - new Date(a.created_at ?? 0).getTime(),
+      );
+      break;
+    case "rating":
+    case "popular":
+    case "distance":
+      // No demo rating/popularity/distance data; preserve deterministic newest order.
+      items = [...items].sort(
+        (a, b) =>
+          new Date(b.created_at ?? 0).getTime() - new Date(a.created_at ?? 0).getTime(),
+      );
+      break;
+    default:
+      break;
+  }
+
+  const page = Math.max(1, params.page ?? 1);
+  const pageSize = Math.max(1, params.pageSize ?? 24);
+  const total = items.length;
+  const start = (page - 1) * pageSize;
+  const pagedItems = items.slice(start, start + pageSize);
+  return { page, page_size: pageSize, total, items: pagedItems };
 }
 
 function toQuery(params: Record<string, string | number | boolean | undefined>): string {
