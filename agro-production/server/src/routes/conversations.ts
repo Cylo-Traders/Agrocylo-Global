@@ -266,22 +266,68 @@ router.post(
       return;
     }
 
-    let conversation = await prisma.conversation.findFirst({
-      where: {
-        campaignId,
-        investorAddress: walletAddress,
-      },
+    const conversation = await prisma.conversation.upsert({
+      where: { campaignId_investorAddress: { campaignId, investorAddress: walletAddress } },
+      create: { campaignId, farmerAddress: campaign.farmerAddress, investorAddress: walletAddress },
+      update: {},
     });
 
-    if (!conversation) {
-      conversation = await prisma.conversation.create({
-        data: {
-          campaignId,
-          farmerAddress: campaign.farmerAddress,
-          investorAddress: walletAddress,
-        },
-      });
+    jsonValidated(res, ConversationResponseSchema, 200, conversation);
+  }),
+);
+
+// GET /conversations — list all conversations for authenticated wallet
+router.get(
+  '/conversations',
+  requireWallet,
+  validateResponse(z.array(ConversationResponseSchema)),
+  asyncHandler(async (req: WalletRequest, res: Response) => {
+    const walletAddress = req.walletAddress!;
+    const conversations = await prisma.conversation.findMany({
+      where: {
+        OR: [{ farmerAddress: walletAddress }, { investorAddress: walletAddress }],
+      },
+      orderBy: { updatedAt: 'desc' },
+    });
+    jsonValidated(res, z.array(ConversationResponseSchema), 200, conversations);
+  }),
+);
+
+// POST /conversations — create conversation from order/trade context
+router.post(
+  '/conversations',
+  requireWallet,
+  writeLimiter,
+  validateBody(z.object({ campaignId: z.string().uuid() })),
+  validateResponse(ConversationResponseSchema),
+  asyncHandler(async (req: WalletRequest, res: Response) => {
+    const walletAddress = req.walletAddress!;
+    const { campaignId } = req.body as { campaignId: string };
+
+    const campaign = await prisma.campaign.findUnique({ where: { id: campaignId } });
+    if (!campaign) {
+      problemDetail(res, req, 404, 'Campaign Not Found', `No campaign with id ${campaignId}`);
+      return;
     }
+
+    if (walletAddress === campaign.farmerAddress) {
+      problemDetail(res, req, 400, 'Bad Request', 'Farmer cannot initiate conversation; investors initiate by investing');
+      return;
+    }
+
+    const investment = await prisma.investment.findFirst({
+      where: { campaignId, investorAddress: walletAddress },
+    });
+    if (!investment) {
+      problemDetail(res, req, 403, 'Forbidden', 'Only campaign investors can create conversations');
+      return;
+    }
+
+    const conversation = await prisma.conversation.upsert({
+      where: { campaignId_investorAddress: { campaignId, investorAddress: walletAddress } },
+      create: { campaignId, farmerAddress: campaign.farmerAddress, investorAddress: walletAddress },
+      update: {},
+    });
 
     jsonValidated(res, ConversationResponseSchema, 200, conversation);
   }),
