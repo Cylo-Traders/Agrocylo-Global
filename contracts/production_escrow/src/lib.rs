@@ -961,7 +961,12 @@ impl ProductionEscrowContract {
         if env.ledger().timestamp() > campaign.deadline {
             return Err(EscrowError::CampaignDeadlinePassed);
         }
-        if campaign.total_raised + amount > campaign.target_amount {
+        if campaign
+            .total_raised
+            .checked_add(amount)
+            .ok_or(EscrowError::InvalidAmount)?
+            > campaign.target_amount
+        {
             return Err(EscrowError::CampaignOverfunded);
         }
 
