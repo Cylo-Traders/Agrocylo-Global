@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { API_BASE_URL as API_BASE } from "@/lib/apiConfig";
 
 export interface FarmerLocation {
@@ -31,11 +31,14 @@ export function useFarmerLocations(opts: UseFarmerLocationsOptions = {}) {
   const [farmers, setFarmers] = useState<FarmerLocation[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const requestGeneration = useRef(0);
 
   const fetchFarmers = useCallback(async () => {
+    const generation = ++requestGeneration.current;
     // Don't query without coordinates - prevents returning all locations
     if (latitude == null || longitude == null) {
       setFarmers([]);
+      setError(null);
       setIsLoading(false);
       return;
     }
@@ -54,12 +57,14 @@ export function useFarmerLocations(opts: UseFarmerLocationsOptions = {}) {
       const res = await fetch(url);
       if (!res.ok) throw new Error(`Failed to fetch farmers: ${res.status}`);
       const data = (await res.json()) as FarmerLocationResponse;
+      if (generation !== requestGeneration.current) return;
       setFarmers(data.farmers ?? data.data ?? []);
     } catch (err) {
+      if (generation !== requestGeneration.current) return;
       setError(err instanceof Error ? err.message : String(err));
       setFarmers([]);
     } finally {
-      setIsLoading(false);
+      if (generation === requestGeneration.current) setIsLoading(false);
     }
   }, [latitude, longitude, radiusKm]);
 

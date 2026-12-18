@@ -241,10 +241,10 @@ export default function CartDrawer() {
           setProgressMessage("Checkout failed: could not confirm cart.");
           return;
         }
-      } else if (hasPendingUpdates) {
+      } else {
         toast.error("Cart confirmation failed. Please retry.");
         setRunning(false);
-        setProgressMessage("Checkout blocked: pending updates failed to persist.");
+        setProgressMessage("Checkout blocked: a confirmed cart snapshot is required.");
         return;
       }
     } catch (err) {
@@ -268,9 +268,10 @@ export default function CartDrawer() {
         snapshotGroups.flatMap((g) => g.items),
       );
     } catch {
-      // A failed re-check must not block checkout — the contract still enforces
-      // settlement — but we could not confirm freshness this time.
-      issues = [];
+      toast.error("Availability could not be verified. Please retry.");
+      setRunning(false);
+      setProgressMessage("Checkout blocked: availability could not be verified.");
+      return;
     }
     if (operationIdRef.current !== opId) return;
     if (issues.length > 0) {
