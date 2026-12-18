@@ -33,6 +33,10 @@ const MessagePaginationSchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
 
+const MessageSearchSchema = z.object({
+  q: z.string().trim().min(1).max(200),
+});
+
 // Must mirror the Prisma `@db.VarChar(4000)` column on Message.content and
 // MarketplaceMessage.content in agro-production/server/prisma/schema.prisma.
 // A higher value here would let oversize rows pass validation only to be
@@ -63,6 +67,7 @@ const MessageResponseSchema = z.object({
   senderAddress: z.string(),
   content: z.string(),
   createdAt: z.string().datetime(),
+  editedAt: z.string().datetime().nullable().optional(),
   deletedAt: z.string().datetime().nullable().optional(),
 });
 
@@ -79,6 +84,13 @@ const MessageListResponseSchema = z.object({
   messages: z.array(MessageResponseSchema),
   nextCursor: z.string().optional(),
 });
+
+const ConversationListResponseSchema = z.array(
+  ConversationResponseSchema.extend({
+    lastMessage: MessageResponseSchema.nullable(),
+    isArchived: z.boolean(),
+  }),
+);
 
 const BlockedUserResponseSchema = z.object({
   id: z.string(),
@@ -166,6 +178,41 @@ async function canAccessCampaignConversation(
 }
 
 // GET /campaigns/:campaignId/conversation — get conversation for campaign
+router.get(
+  '/conversations',
+  requireWallet,
+  validateResponse(ConversationListResponseSchema),
+  asyncHandler(async (req: WalletRequest, res: Response) => {
+    const walletAddress = req.walletAddress!;
+    const conversations = await prisma.conversation.findMany({
+      where: {
+        OR: [
+          { farmerAddress: { equals: walletAddress, mode: 'insensitive' } },
+          { investorAddress: { equals: walletAddress, mode: 'insensitive' } },
+        ],
+      },
+      include: {
+        messages: {
+          where: { deletedAt: null },
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+        },
+      },
+      orderBy: { updatedAt: 'desc' },
+    });
+
+    jsonValidated(
+      res,
+      ConversationListResponseSchema,
+      200,
+      conversations.map(({ messages, ...conversation }) => ({
+        ...conversation,
+        lastMessage: messages[0] ?? null,
+      })),
+    );
+  }),
+);
+
 router.get(
   '/campaigns/:campaignId/conversation',
   requireWallet,
@@ -355,6 +402,34 @@ router.get(
   }),
 );
 
+router.get(
+  '/conversations/:id/messages/search',
+  requireWallet,
+  validateParams(ConversationIdParamSchema),
+  validateQuery(MessageSearchSchema),
+  validateResponse(z.array(MessageResponseSchema)),
+  asyncHandler(async (req: WalletRequest, res: Response) => {
+    const { id } = req.params;
+    const { q } = req.query as unknown as z.infer<typeof MessageSearchSchema>;
+    const participantCheck = await checkParticipant(id, req.walletAddress!);
+    if (!participantCheck) {
+      problemDetail(res, req, 403, 'Forbidden', 'You do not have access to this conversation');
+      return;
+    }
+
+    const messages = await prisma.message.findMany({
+      where: {
+        conversationId: id,
+        deletedAt: null,
+        content: { contains: q, mode: 'insensitive' },
+      },
+      orderBy: { createdAt: 'asc' },
+      take: 100,
+    });
+    jsonValidated(res, z.array(MessageResponseSchema), 200, messages);
+  }),
+);
+
 // POST /conversations/:id/messages — send a message
 router.post(
   '/conversations/:id/messages',
@@ -466,7 +541,7 @@ router.patch(
       return;
     }
 
-    if (message.senderAddress !== walletAddress) {
+    if (message.senderAddress.toLowerCase() !== walletAddress.toLowerCase()) {
       problemDetail(
         res,
         req,
@@ -484,7 +559,7 @@ router.patch(
 
     const updated = await prisma.message.update({
       where: { id: messageId },
-      data: { content },
+      data: { content, editedAt: new Date() },
     });
 
     broadcastTo(participantCheck.otherParty, 'message.edited', updated);
@@ -535,7 +610,7 @@ router.delete(
       return;
     }
 
-    if (message.senderAddress !== walletAddress) {
+    if (message.senderAddress.toLowerCase() !== walletAddress.toLowerCase()) {
       problemDetail(
         res,
         req,

@@ -1,11 +1,14 @@
 import type { Message, Conversation } from '../types/messaging';
+import { apiRequest } from '../lib/apiHelper';
 import { API_BASE_URL } from '../lib/apiConfig';
 
-const API_BASE = API_BASE_URL;
+const CONVERSATIONS_API = '/api/v1/conversations';
 
 interface WebSocketPayload {
+  version: string;
   type: string;
   payload: unknown;
+  timestamp: string;
 }
 
 type WebSocketListener<T = unknown> = (data: T) => void;
@@ -14,48 +17,80 @@ type WebSocketListener<T = unknown> = (data: T) => void;
 
 class MessagingWebSocket {
   private ws: WebSocket | null = null;
+  private token: string | null = null;
+  private generation = 0;
   private listeners: Map<string, Set<WebSocketListener<unknown>>> = new Map();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private maxReconnectAttempts = 5;
 
   connect(token: string) {
-    if (this.ws?.readyState === WebSocket.OPEN) return;
+    if (!token) {
+      this.disconnect();
+      return;
+    }
+    if (this.token === token && this.ws &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
 
-    const wsUrl = `${API_BASE.replace('http', 'ws')}/messaging?token=${token}`;
-    this.ws = new WebSocket(wsUrl);
+    this.clearReconnectTimer();
+    this.token = token;
+    const generation = ++this.generation;
+    this.ws?.close();
+    const endpoint = new URL(API_BASE_URL, window.location.href);
+    endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
+    endpoint.pathname = '/ws';
+    endpoint.search = '';
+    const ws = new WebSocket(endpoint);
+    this.ws = ws;
 
-    this.ws.onopen = () => {
+    ws.onopen = () => {
+      if (generation !== this.generation) {
+        ws.close();
+        return;
+      }
+      ws.send(JSON.stringify({ type: 'auth', token }));
       this.reconnectAttempts = 0;
       this.emit('connected', {});
     };
 
-    this.ws.onmessage = (event) => {
+    ws.onmessage = (event) => {
       try {
-        const data = JSON.parse(event.data);
-        this.emit(data.type, data.payload);
+        const data = JSON.parse(event.data) as WebSocketPayload;
+        if (data.version !== '1' || typeof data.type !== 'string') return;
+        const payload = data.type.startsWith('message.') &&
+          data.type !== 'message.deleted' &&
+          data.type !== 'message.typing'
+          ? mapMessage(data.payload as ApiMessage)
+          : data.payload;
+        this.emit(data.type, payload);
       } catch (err) {
         console.error('Failed to parse WebSocket message:', err);
       }
     };
 
-    this.ws.onclose = () => {
-      this.attemptReconnect(token);
+    ws.onclose = () => {
+      if (generation === this.generation && this.token === token) this.attemptReconnect();
     };
 
-    this.ws.onerror = (error) => {
+    ws.onerror = (error) => {
       console.error('WebSocket error:', error);
       this.emit('error', error);
     };
   }
 
-  private attemptReconnect(token: string) {
+  private attemptReconnect() {
     if (this.reconnectAttempts >= this.maxReconnectAttempts) return;
-    
     this.reconnectAttempts++;
+    const generation = this.generation;
     this.reconnectTimer = setTimeout(() => {
-      this.connect(token);
+      this.reconnectTimer = null;
+      if (generation === this.generation && this.token) this.connect(this.token);
     }, Math.min(1000 * Math.pow(2, this.reconnectAttempts), 30000));
+  }
+
+  private clearReconnectTimer() {
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
   }
 
   on<T = unknown>(event: string, callback: WebSocketListener<T>) {
@@ -77,14 +112,19 @@ class MessagingWebSocket {
 
   send(type: string, payload: unknown) {
     if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type, payload }));
+      if (type === 'typing' && typeof payload === 'object' && payload !== null) {
+        this.ws.send(JSON.stringify({ type, ...payload }));
+      }
     }
   }
 
   disconnect() {
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    this.ws?.close();
+    this.clearReconnectTimer();
+    this.token = null;
+    this.generation++;
+    const ws = this.ws;
     this.ws = null;
+    ws?.close();
   }
 }
 
@@ -93,11 +133,59 @@ export const messagingSocket = new MessagingWebSocket();
 //  REST API Methods 
 
 export async function fetchConversations(): Promise<Conversation[]> {
-  const res = await fetch(`${API_BASE}/conversations`, {
-    credentials: 'include',
+  const conversations = await apiRequest<{
+    id: string;
+    campaignId: string;
+    farmerAddress: string;
+    investorAddress: string;
+    createdAt: string;
+    updatedAt: string;
+    isArchived: boolean;
+    lastMessage: ApiMessage | null;
+  }[]>(CONVERSATIONS_API);
+  return conversations.map((conversation) => {
+    const participants = [
+      { id: conversation.farmerAddress, name: conversation.farmerAddress, role: 'farmer' as const },
+      { id: conversation.investorAddress, name: conversation.investorAddress, role: 'investor' as const },
+    ];
+    const lastMessage = conversation.lastMessage
+      ? mapMessage(conversation.lastMessage)
+      : undefined;
+    return {
+      ...conversation,
+      createdAt: new Date(conversation.createdAt),
+      updatedAt: new Date(conversation.updatedAt),
+      participants,
+      lastMessage,
+      unreadCount: 0,
+      isMuted: false,
+    };
   });
-  if (!res.ok) throw new Error('Failed to fetch conversations');
-  return res.json();
+}
+
+interface ApiMessage {
+  id: string;
+  conversationId: string;
+  senderAddress: string;
+  content: string;
+  createdAt: string;
+  editedAt?: string | null;
+  deletedAt?: string | null;
+}
+
+function mapMessage(message: ApiMessage): Message {
+  return {
+    id: message.id,
+    conversationId: message.conversationId,
+    senderId: message.senderAddress,
+    content: message.content,
+    type: 'text',
+    reactions: [],
+    isEdited: Boolean(message.editedAt),
+    ...(message.editedAt ? { editedAt: new Date(message.editedAt) } : {}),
+    createdAt: new Date(message.createdAt),
+    readBy: [],
+  };
 }
 
 export async function fetchMessages(
@@ -108,34 +196,21 @@ export async function fetchMessages(
   const params = new URLSearchParams({ limit: String(limit) });
   if (cursor) params.append('cursor', cursor);
   
-  const res = await fetch(
-    `${API_BASE}/conversations/${conversationId}/messages?${params}`,
-    { credentials: 'include' }
+  const result = await apiRequest<{ messages: ApiMessage[]; nextCursor?: string }>(
+    `${CONVERSATIONS_API}/${conversationId}/messages?${params}`,
   );
-  if (!res.ok) throw new Error('Failed to fetch messages');
-  return res.json();
+  return { ...result, messages: result.messages.map(mapMessage) };
 }
 
 export async function sendMessage(
   conversationId: string,
   content: string,
-  type: Message['type'] = 'text',
-  file?: File,
-  replyTo?: string
 ): Promise<Message> {
-  const formData = new FormData();
-  formData.append('content', content);
-  formData.append('type', type);
-  if (file) formData.append('file', file);
-  if (replyTo) formData.append('replyTo', replyTo);
-
-  const res = await fetch(`${API_BASE}/conversations/${conversationId}/messages`, {
-    method: 'POST',
-    body: formData,
-    credentials: 'include',
-  });
-  if (!res.ok) throw new Error('Failed to send message');
-  return res.json();
+  const message = await apiRequest<ApiMessage>(
+    `${CONVERSATIONS_API}/${conversationId}/messages`,
+    { method: 'POST', body: { content } },
+  );
+  return mapMessage(message);
 }
 
 export async function editMessage(
@@ -143,31 +218,18 @@ export async function editMessage(
   messageId: string,
   newContent: string
 ): Promise<Message> {
-  const res = await fetch(
-    `${API_BASE}/conversations/${conversationId}/messages/${messageId}`,
-    {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content: newContent }),
-      credentials: 'include',
-    }
+  const message = await apiRequest<ApiMessage>(
+    `${CONVERSATIONS_API}/${conversationId}/messages/${messageId}`,
+    { method: 'PATCH', body: { content: newContent } },
   );
-  if (!res.ok) throw new Error('Failed to edit message');
-  return res.json();
+  return mapMessage(message);
 }
 
 export async function deleteMessage(
   conversationId: string,
   messageId: string
 ): Promise<void> {
-  const res = await fetch(
-    `${API_BASE}/conversations/${conversationId}/messages/${messageId}`,
-    {
-      method: 'DELETE',
-      credentials: 'include',
-    }
-  );
-  if (!res.ok) throw new Error('Failed to delete message');
+  await apiRequest(`${CONVERSATIONS_API}/${conversationId}/messages/${messageId}`, { method: 'DELETE' });
 }
 
 export async function addReaction(
@@ -175,76 +237,49 @@ export async function addReaction(
   messageId: string,
   emoji: string
 ): Promise<void> {
-  const res = await fetch(
-    `${API_BASE}/conversations/${conversationId}/messages/${messageId}/reactions`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ emoji }),
-      credentials: 'include',
-    }
-  );
-  if (!res.ok) throw new Error('Failed to add reaction');
+  await apiRequest(`${CONVERSATIONS_API}/${conversationId}/messages/${messageId}/reactions`, {
+    method: 'POST',
+    body: { emoji },
+  });
 }
 
 export async function markAsRead(conversationId: string): Promise<void> {
-  await fetch(`${API_BASE}/conversations/${conversationId}/read`, {
-    method: 'POST',
-    credentials: 'include',
-  });
+  await apiRequest(`${CONVERSATIONS_API}/${conversationId}/read`, { method: 'POST' });
 }
 
 export async function searchMessages(
   conversationId: string,
   query: string
 ): Promise<Message[]> {
-  const res = await fetch(
-    `${API_BASE}/conversations/${conversationId}/messages/search?q=${encodeURIComponent(query)}`,
-    { credentials: 'include' }
+  const messages = await apiRequest<ApiMessage[]>(
+    `${CONVERSATIONS_API}/${conversationId}/messages/search?q=${encodeURIComponent(query)}`,
   );
-  if (!res.ok) throw new Error('Search failed');
-  return res.json();
+  return messages.map(mapMessage);
 }
 
 // Admin Actions 
 
 export async function blockUser(conversationId: string, userId: string): Promise<void> {
-  await fetch(`${API_BASE}/conversations/${conversationId}/block`, {
+  await apiRequest(`${CONVERSATIONS_API}/${conversationId}/block`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ userId }),
-    credentials: 'include',
+    body: { blockedAddress: userId },
   });
 }
 
 export async function unblockUser(conversationId: string, userId: string): Promise<void> {
-  await fetch(`${API_BASE}/conversations/${conversationId}/unblock`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ userId }),
-    credentials: 'include',
-  });
+  await apiRequest(`${CONVERSATIONS_API}/${conversationId}/unblock`, { method: 'POST', body: { blockedAddress: userId } });
 }
 
 export async function muteConversation(conversationId: string): Promise<void> {
-  await fetch(`${API_BASE}/conversations/${conversationId}/mute`, {
-    method: 'POST',
-    credentials: 'include',
-  });
+  await apiRequest(`${CONVERSATIONS_API}/${conversationId}/mute`, { method: 'POST' });
 }
 
 export async function unmuteConversation(conversationId: string): Promise<void> {
-  await fetch(`${API_BASE}/conversations/${conversationId}/unmute`, {
-    method: 'POST',
-    credentials: 'include',
-  });
+  await apiRequest(`${CONVERSATIONS_API}/${conversationId}/unmute`, { method: 'POST' });
 }
 
 export async function archiveConversation(conversationId: string): Promise<void> {
-  await fetch(`${API_BASE}/conversations/${conversationId}/archive`, {
-    method: 'POST',
-    credentials: 'include',
-  });
+  await apiRequest(`${CONVERSATIONS_API}/${conversationId}/archive`, { method: 'POST' });
 }
 
 export async function reportMessage(
@@ -252,12 +287,7 @@ export async function reportMessage(
   messageId: string,
   reason: string
 ): Promise<void> {
-  await fetch(`${API_BASE}/conversations/${conversationId}/report`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ messageId, reason }),
-    credentials: 'include',
-  });
+  await apiRequest(`${CONVERSATIONS_API}/${conversationId}/report`, { method: 'POST', body: { messageId, reason } });
 }
 
 // Typing Indicators 

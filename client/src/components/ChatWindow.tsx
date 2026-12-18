@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from 'react';
-import type { Message, User } from '../types/messaging';
+import { normalizeParticipantId, type Message, type User } from '../types/messaging';
 
 interface ChatWindowProps {
   messages: Message[];
@@ -49,10 +49,21 @@ export default function ChatWindow({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<Message[]>([]);
   const [isSearching, setIsSearching] = useState(false);
+  const [searchSubmitted, setSearchSubmitted] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [selectedSearchMessage, setSelectedSearchMessage] = useState<Message | null>(null);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const searchRequestRef = useRef(0);
+  const visibleMessages = [
+    ...messages,
+    ...(selectedSearchMessage && !messages.some((message) => message.id === selectedSearchMessage.id)
+      ? [selectedSearchMessage]
+      : []),
+  ].sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
 
   // Auto-scroll to bottom on new messages
   useEffect(() => {
@@ -60,6 +71,14 @@ export default function ChatWindow({
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
   }, [messages.length, hasMore]);
+
+  useEffect(() => {
+    if (!highlightedMessageId) return;
+    const target = Array.from(
+      messagesContainerRef.current?.querySelectorAll<HTMLElement>('[data-message-id]') ?? [],
+    ).find((element) => element.dataset.messageId === highlightedMessageId);
+    target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [highlightedMessageId, visibleMessages.length]);
 
   // Handle scroll for pagination
   const handleScroll = useCallback(() => {
@@ -112,22 +131,51 @@ export default function ChatWindow({
   const handleSearch = async () => {
     if (!searchQuery.trim() || !onSearch) return;
     
+    const requestId = ++searchRequestRef.current;
     setIsSearching(true);
+    setSearchSubmitted(true);
+    setSearchError(null);
+    setSearchResults([]);
     try {
       const results = await onSearch(searchQuery);
-      setSearchResults(results);
+      if (requestId === searchRequestRef.current) setSearchResults(results);
     } catch (err) {
-      console.error('Search failed:', err);
+      if (requestId === searchRequestRef.current) {
+        setSearchError(err instanceof Error ? err.message : 'Search failed');
+      }
     } finally {
-      setIsSearching(false);
+      if (requestId === searchRequestRef.current) setIsSearching(false);
     }
+  };
+
+  const clearSearch = () => {
+    searchRequestRef.current++;
+    setIsSearching(false);
+    setSearchQuery('');
+    setSearchResults([]);
+    setSearchSubmitted(false);
+    setSearchError(null);
+    setSelectedSearchMessage(null);
+    setHighlightedMessageId(null);
+  };
+
+  const openSearchResult = (message: Message) => {
+    searchRequestRef.current++;
+    setIsSearching(false);
+    setSelectedSearchMessage(message);
+    setHighlightedMessageId(message.id);
+    setSearchQuery('');
+    setSearchResults([]);
+    setSearchSubmitted(false);
+    setSearchError(null);
   };
 
   const formatMessageTime = (date: Date) => {
     return new Date(date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   };
 
-  const isOwnMessage = (msg: Message) => msg.senderId === currentUserId;
+  const isOwnMessage = (msg: Message) =>
+    normalizeParticipantId(msg.senderId) === normalizeParticipantId(currentUserId);
 
   return (
     <div className="flex flex-col h-full bg-gray-50">
@@ -157,7 +205,16 @@ export default function ChatWindow({
               type="text"
               placeholder="Search messages..."
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => {
+                searchRequestRef.current++;
+                setIsSearching(false);
+                setSearchQuery(e.target.value);
+                setSearchResults([]);
+                setSearchSubmitted(false);
+                setSearchError(null);
+                setSelectedSearchMessage(null);
+                setHighlightedMessageId(null);
+              }}
               onKeyDown={(e) => e.key === 'Enter' && handleSearch()}
               className="pl-9 pr-4 py-2 bg-gray-100 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 w-48"
             />
@@ -190,12 +247,37 @@ export default function ChatWindow({
       </div>
 
       {/*  Search Results  */}
-      {searchResults.length > 0 && (
-        <div className="bg-yellow-50 px-4 py-2 border-b border-yellow-200 flex items-center justify-between">
-          <span className="text-sm text-yellow-800">{searchResults.length} results found</span>
-          <button onClick={() => { setSearchResults([]); setSearchQuery(''); }} className="text-sm text-yellow-600 hover:text-yellow-800">
-            Clear
-          </button>
+      {(isSearching || searchError || searchSubmitted || searchResults.length > 0) && (
+        <div className="bg-yellow-50 px-4 py-3 border-b border-yellow-200" aria-live="polite">
+          <div className="flex items-center justify-between">
+            <span className="text-sm text-yellow-800">
+              {isSearching ? 'Searching messages…'
+                : searchError ? `Search failed: ${searchError}`
+                  : searchResults.length ? `${searchResults.length} results found`
+                    : 'No messages found'}
+            </span>
+            <button onClick={clearSearch} className="text-sm text-yellow-700 hover:text-yellow-900">
+              Clear
+            </button>
+          </div>
+          {searchResults.length > 0 && (
+            <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto">
+              {searchResults.map((result) => (
+                <li key={result.id}>
+                  <button
+                    type="button"
+                    onClick={() => openSearchResult(result)}
+                    className="w-full rounded px-2 py-1 text-left text-sm hover:bg-yellow-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-yellow-700"
+                  >
+                    <span className="block truncate">{result.content}</span>
+                    <time className="text-xs text-yellow-800" dateTime={new Date(result.createdAt).toISOString()}>
+                      {new Date(result.createdAt).toLocaleString()}
+                    </time>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
 
@@ -211,14 +293,15 @@ export default function ChatWindow({
           </div>
         )}
 
-        {messages.map((msg) => {
+        {visibleMessages.map((msg) => {
           const own = isOwnMessage(msg);
           const showPicker = showEmojiPicker === msg.id;
 
           return (
             <div
               key={msg.id}
-              className={`flex ${own ? 'justify-end' : 'justify-start'} group`}
+              data-message-id={msg.id}
+              className={`flex ${own ? 'justify-end' : 'justify-start'} group ${highlightedMessageId === msg.id ? 'rounded-xl ring-4 ring-yellow-400' : ''}`}
             >
               <div className={`max-w-[70%] ${own ? 'bg-blue-500 text-white' : 'bg-white text-gray-900'} rounded-2xl px-4 py-2.5 shadow-sm relative`}>
                 {/* Edit mode */}
