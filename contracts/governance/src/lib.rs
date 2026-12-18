@@ -270,6 +270,7 @@ impl GovernanceContract {
         }
         bump_instance(&env);
 
+        let voter_clone = voter.clone();
         let key = DataKey::VoterWeight(voter);
         let prev: u64 = env.storage().instance().get(&key).unwrap_or(0);
         let total: u64 = env
@@ -282,10 +283,19 @@ impl GovernanceContract {
             .and_then(|t| t.checked_add(weight))
             .ok_or(GovernanceError::InvalidWeight)?;
 
+        let prev_weight = prev;
         env.storage().instance().set(&key, &weight);
         env.storage()
             .instance()
             .set(&DataKey::TotalWeight, &new_total);
+
+        // Issue #1574: emit a versioned event so off-chain indexers can
+        // reconstruct every voter-weight change. Emitted after the state
+        // write succeeds to satisfy "event only after state change".
+        env.events().publish(
+            (t_governance(), symbol_short!("wt_set")),
+            (EVENT_SCHEMA_VERSION, voter_clone, prev_weight, weight, new_total),
+        );
         Ok(())
     }
 
@@ -687,6 +697,11 @@ impl GovernanceContract {
                 .ok_or(GovernanceError::InvalidConfig)?
                 .into_val(env);
             env.storage().instance().set(&DataKey::Guardian, &guardian);
+            // Issue #1574: emit guardian change event after state write.
+            env.events().publish(
+                (t_governance(), symbol_short!("grd_set")),
+                (EVENT_SCHEMA_VERSION, guardian),
+            );
             Ok(())
         } else if *function_name == Symbol::new(env, "unpause") {
             if !env
@@ -714,6 +729,11 @@ impl GovernanceContract {
                     .instance()
                     .set(&DataKey::SchemaVersion, &CURRENT_SCHEMA_VERSION);
             }
+            // Issue #1574: emit migration event after state write.
+            env.events().publish(
+                (t_governance(), symbol_short!("migrated")),
+                (EVENT_SCHEMA_VERSION, stored, CURRENT_SCHEMA_VERSION),
+            );
             Ok(())
         } else {
             Err(GovernanceError::InvalidConfig)
