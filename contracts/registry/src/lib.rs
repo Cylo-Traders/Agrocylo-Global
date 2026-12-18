@@ -32,7 +32,8 @@ pub enum RegistryError {
     ContractPaused = 13,
     AlreadyPaused = 14,
     NotPaused = 15,
-    ProvenanceLinkLimitReached = 16,
+    InvalidBatchInput = 16,
+    ProvenanceLinkLimitReached = 17,
 }
 
 const MAX_PROVENANCE_LINKS: u32 = 50;
