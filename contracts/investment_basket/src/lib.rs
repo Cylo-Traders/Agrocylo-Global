@@ -633,11 +633,21 @@ impl InvestmentBasketContract {
         }
 
         let token_client = token::Client::new(&env, &basket.token);
+        let balance_before: i128 = token_client.balance(&env.current_contract_address());
         token_client.transfer(&depositor, &env.current_contract_address(), &amount);
+        let balance_after: i128 = token_client.balance(&env.current_contract_address());
+        let received = balance_after
+            .checked_sub(balance_before)
+            .ok_or(BasketError::InvalidAmount)?;
+        if received <= 0 {
+            return Err(BasketError::InvalidAmount);
+        }
 
         let deposit_key = DataKey::Deposit(basket_id, depositor.clone());
         let prev: i128 = env.storage().persistent().get(&deposit_key).unwrap_or(0);
-        let new_deposit = prev.checked_add(amount).ok_or(BasketError::InvalidAmount)?;
+        let new_deposit = prev
+            .checked_add(received)
+            .ok_or(BasketError::InvalidAmount)?;
         env.storage().persistent().set(&deposit_key, &new_deposit);
         env.storage()
             .persistent()
@@ -645,13 +655,13 @@ impl InvestmentBasketContract {
 
         basket.total_deposit = basket
             .total_deposit
-            .checked_add(amount)
+            .checked_add(received)
             .ok_or(BasketError::InvalidAmount)?;
         save_basket(&env, &basket);
 
         env.events().publish(
             (t_basket(), symbol_short!("deposit")),
-            (EVENT_SCHEMA_VERSION, basket_id, depositor, amount),
+            (EVENT_SCHEMA_VERSION, basket_id, depositor, received),
         );
         Ok(())
     }
@@ -699,7 +709,11 @@ impl InvestmentBasketContract {
                     .checked_sub(allocated)
                     .ok_or(BasketError::InvalidAmount)?
             } else {
-                (basket.total_deposit * c.weight_bps as i128) / BPS_DENOM as i128
+                basket
+                    .total_deposit
+                    .checked_mul(c.weight_bps as i128)
+                    .ok_or(BasketError::InvalidAmount)?
+                    / BPS_DENOM as i128
             };
             if share > 0 {
                 if escrow_client::try_invest(
@@ -848,7 +862,7 @@ impl InvestmentBasketContract {
             if c.swept {
                 continue;
             }
-            if let Some(collected) = sweep_constituent(&env, &basket.escrow_contract, &c) {
+            if let Some(collected) = sweep_constituent(&env, &basket.escrow_contract, &c, &basket.token) {
                 c.collected_amount = collected;
                 c.swept = true;
                 basket.total_collected = basket
@@ -870,7 +884,11 @@ impl InvestmentBasketContract {
         let claim_key = DataKey::Claimed(basket_id, depositor.clone());
         let already_paid: i128 = env.storage().persistent().get(&claim_key).unwrap_or(0);
 
-        let fair_share = (basket.total_collected * deposit_amount) / basket.total_deposit;
+        let fair_share = basket
+            .total_collected
+            .checked_mul(deposit_amount)
+            .ok_or(BasketError::NothingToClaim)?
+            / basket.total_deposit;
         let payout = fair_share
             .checked_sub(already_paid)
             .ok_or(BasketError::NothingToClaim)?;
@@ -996,24 +1014,40 @@ fn save_basket(env: &Env, b: &Basket) {
 /// first (Settled campaigns), then refund (Failed campaigns). Returns None
 /// if the campaign is still active or nothing was collectible, so the caller
 /// can skip it without failing the whole batch.
+///
+/// Issue #1570: balance delta is measured rather than trusting the reported
+/// amount, defending against fee-on-transfer tokens and misbehaving escrows.
 fn sweep_constituent(
     env: &Env,
     escrow_contract: &Address,
     constituent: &BasketConstituent,
+    token: &Address,
 ) -> Option<i128> {
-    if let Some(amount) =
+    let token_client = token::Client::new(env, token);
+    let balance_before: i128 = token_client.balance(&env.current_contract_address());
+
+    let reported = if let Some(amount) =
         escrow_client::try_claim_returns(env, escrow_contract, constituent.campaign_id)
     {
-        if amount > 0 {
-            return Some(amount);
-        }
+        if amount > 0 { amount } else { 0 }
+    } else if let Some(amount) =
+        escrow_client::try_refund(env, escrow_contract, constituent.campaign_id)
+    {
+        if amount > 0 { amount } else { 0 }
+    } else {
+        return None;
+    };
+
+    if reported == 0 {
+        return None;
     }
-    if let Some(amount) = escrow_client::try_refund(env, escrow_contract, constituent.campaign_id) {
-        if amount > 0 {
-            return Some(amount);
-        }
+
+    let balance_after: i128 = token_client.balance(&env.current_contract_address());
+    let delta = balance_after.checked_sub(balance_before).unwrap_or(0);
+    if delta <= 0 {
+        return None;
     }
-    None
+    Some(delta)
 }
 
 /// Minimal production_escrow client for cross-contract calls. Uses

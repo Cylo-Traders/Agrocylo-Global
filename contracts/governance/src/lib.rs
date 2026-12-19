@@ -419,6 +419,7 @@ impl GovernanceContract {
             status: ProposalStatus::Voting,
         };
         save_proposal(env, &proposal);
+        increment_active_voting(env);
 
         env.events().publish(
             (t_governance(), symbol_short!("proposed")),
@@ -539,6 +540,7 @@ impl GovernanceContract {
         if proposal.votes_for < quorum || proposal.votes_for <= proposal.votes_against {
             proposal.status = ProposalStatus::Rejected;
             save_proposal(&env, &proposal);
+            decrement_active_voting(&env);
             env.events().publish(
                 (t_governance(), symbol_short!("rejected")),
                 (EVENT_SCHEMA_VERSION, proposal_id),
@@ -549,6 +551,7 @@ impl GovernanceContract {
         proposal.status = ProposalStatus::Queued;
         proposal.queued_at = env.ledger().timestamp();
         save_proposal(&env, &proposal);
+        decrement_active_voting(&env);
 
         env.events().publish(
             (t_governance(), symbol_short!("queued")),
@@ -943,30 +946,39 @@ fn voter_weight(env: &Env, voter: &Address) -> u64 {
         .unwrap_or(0)
 }
 
-/// Issue #1247: whether any proposal is still within its voting window and
-/// could therefore accept another vote. Once a proposal's `voting_ends_at`
-/// has passed it can no longer be voted on, so it no longer locks weights —
-/// this avoids requiring `queue()` to run before weights can change again
-/// (which would otherwise let an abandoned proposal lock weights forever).
+/// Issue #1247 / Issue #1568: O(1) check whether any proposal is currently
+/// accepting votes. The counter is incremented when a proposal enters the
+/// Voting state and decremented when it leaves (queued, rejected, or cancelled).
 fn any_proposal_accepting_votes(env: &Env) -> bool {
-    let count: u64 = env
+    env.storage()
+        .instance()
+        .get::<_, u64>(&DataKey::ActiveVotingCount)
+        .unwrap_or(0)
+        > 0
+}
+
+fn increment_active_voting(env: &Env) {
+    let n: u64 = env
         .storage()
         .instance()
-        .get(&DataKey::ProposalCount)
+        .get(&DataKey::ActiveVotingCount)
         .unwrap_or(0);
-    let now = env.ledger().timestamp();
-    for id in 1..=count {
-        if let Some(p) = env
-            .storage()
-            .persistent()
-            .get::<_, Proposal>(&DataKey::Proposal(id))
-        {
-            if p.status == ProposalStatus::Voting && now <= p.voting_ends_at {
-                return true;
-            }
-        }
+    env.storage()
+        .instance()
+        .set(&DataKey::ActiveVotingCount, &(n + 1));
+}
+
+fn decrement_active_voting(env: &Env) {
+    let n: u64 = env
+        .storage()
+        .instance()
+        .get(&DataKey::ActiveVotingCount)
+        .unwrap_or(0);
+    if n > 0 {
+        env.storage()
+            .instance()
+            .set(&DataKey::ActiveVotingCount, &(n - 1));
     }
-    false
 }
 
 fn load_proposal(env: &Env, id: u64) -> Result<Proposal, GovernanceError> {
