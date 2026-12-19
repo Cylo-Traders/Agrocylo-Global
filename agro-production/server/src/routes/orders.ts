@@ -179,28 +179,30 @@ router.post(
       // by replacing the placeholder with the real on-chain id.
       const intentId = `intent:${randomUUID()}`;
 
-      const order = await prisma.order.create({
-        data: {
-          onChainId: intentId,
-          campaignId: campaign.id,
-          buyerAddress,
-          amount,
-          ledger: 0,
-          txHash: null,
-        },
-      });
-
-      await prisma.transaction.create({
-        data: {
-          campaignId: campaign.id,
-          eventType: 'order.created_intent',
-          payload: { idempotencyKey, intent: true, intentId },
-          ledger: 0,
-          // Negative indexes are reserved for off-chain intents; chain events
-          // use non-negative indexes from their ledger.
-          eventIndex: -randomInt(1, 2_147_483_647),
-          txHash: null,
-        },
+      const order = await prisma.$transaction(async (tx) => {
+        const created = await tx.order.create({
+          data: {
+            onChainId: intentId,
+            campaignId: campaign.id,
+            buyerAddress,
+            amount,
+            ledger: 0,
+            txHash: null,
+          },
+        });
+        await tx.transaction.create({
+          data: {
+            campaignId: campaign.id,
+            eventType: 'order.created_intent',
+            payload: { idempotencyKey, intent: true, intentId },
+            ledger: 0,
+            // Negative indexes are reserved for off-chain intents; chain events
+            // use non-negative indexes from their ledger.
+            eventIndex: -randomInt(1, 2_147_483_647),
+            txHash: null,
+          },
+        });
+        return created;
       });
 
       const response = order;

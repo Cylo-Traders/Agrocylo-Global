@@ -16,13 +16,29 @@ export interface ListNotificationsOptions {
   limit?: number;
 }
 
+function mapTypeToPreferenceKey(type: string): string {
+  const lower = type.toLowerCase();
+  if (lower.includes('order')) return 'order_updates';
+  if (lower.includes('dispute')) return 'dispute_alerts';
+  if (lower.includes('price')) return 'campaign_updates';
+  if (lower.includes('demand')) return 'campaign_updates';
+  if (lower.includes('weather')) return 'campaign_updates';
+  return 'milestone_events';
+}
+
 export async function createNotification(
   walletAddress: string,
   message: string,
   type: string,
   orderId?: string,
   campaignId?: string,
-): Promise<NotificationRecord> {
+): Promise<NotificationRecord | null> {
+  const prefs = await getNotificationPreferences(walletAddress);
+  const prefKey = mapTypeToPreferenceKey(type);
+  if (prefs[prefKey] === false) {
+    return null;
+  }
+
   const notification = await prisma.notification.create({
     data: {
       walletAddress,
