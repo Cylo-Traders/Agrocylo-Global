@@ -230,3 +230,20 @@ must be backfilled before their buyers can advance milestones:
 
 New confirmations update the counter exactly once at confirmation time, so
 backfill and live updates cannot double-count the same order or share.
+
+## 6. Bounded order-index migration (Issue #1573)
+
+`contracts/escrow` previously appended every order id to unbounded persistent
+`BuyerOrders(addr)` and `FarmerOrders(addr)` vectors. The new code writes each
+order id to a bounded indexed key (`BuyerOrderAt(addr, idx)` / `FarmerOrderAt`)
+with an O(1) per-write cost independent of account history.
+
+**New deployments** (deployed from this WASM or later) never write to the
+legacy vectors; they use the indexed keys from the first order onwards.
+
+**Upgraded deployments** (live contracts with existing history in the legacy
+vectors) must run `migrate_order_indexes` once per account after upgrade:
+
+1. While paused (step 4 above), call `migrate_order_indexes(caller, account, is_buyer)` for each account that has existing history in the old `BuyerOrders` / `FarmerOrders` vectors. The call is governance-gated (admin-only before governance is set, governance-only once set). The function shifts any new-path entries (written after the upgrade but before migration) up by the legacy vector length, then writes the legacy entries at the front so the final indexed store is ordered chronologically. The call is idempotent — a `BuyerOrderMigrationDone` / `FarmerOrderMigrationDone` marker prevents re-migration.
+2. After migration the new paged getters (`get_orders_by_buyer_page`, `get_orders_by_farmer_page`) return the full history. The old getters (`get_orders_by_buyer`, `get_orders_by_farmer`) continue to read from the legacy vectors for backward compatibility.
+3. Once all accounts are migrated and verified, governance can unpause.
