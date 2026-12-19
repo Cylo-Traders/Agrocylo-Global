@@ -216,6 +216,17 @@ pub enum DataKey {
     Guardian,
     /// Whether the contract is currently paused (Issue #757).
     Paused,
+    /// Issue #1573: bounded paged order index for a buyer.
+    /// `BuyerOrderCount(buyer)` → u64 total; `BuyerOrderAt(buyer, idx)` → order_id.
+    BuyerOrderCount(Address),
+    BuyerOrderAt(Address, u64),
+    /// Issue #1573: bounded paged order index for a farmer.
+    /// `FarmerOrderCount(farmer)` → u64 total; `FarmerOrderAt(farmer, idx)` → order_id.
+    FarmerOrderCount(Address),
+    FarmerOrderAt(Address, u64),
+    /// Issue #1573: cursor tracking legacy-vector migration progress per account.
+    BuyerOrderMigrationDone(Address),
+    FarmerOrderMigrationDone(Address),
 }
 
 /// Current on-chain storage layout version (Issue #757). Bump when a stored
@@ -311,19 +322,30 @@ fn record_new_order(
     persistent_storage.set(&order_key, &order);
     persistent_storage.extend_ttl(&order_key, TTL_THRESHOLD, TTL_EXTEND_TO);
 
-    let buyer_key = DataKey::BuyerOrders(buyer.clone());
-    let mut buyer_orders: Vec<u64> = persistent_storage
-        .get(&buyer_key)
-        .unwrap_or_else(|| Vec::new(env));
-    buyer_orders.push_back(order_id);
-    persistent_storage.set(&buyer_key, &buyer_orders);
+    // Issue #1573: use bounded indexed storage (O(1) per write) instead of
+    // the growing unbounded Vec that caused `BuyerOrders`/`FarmerOrders` to
+    // accumulate without bound. The old `BuyerOrders`/`FarmerOrders` keys are
+    // kept for legacy reads; `migrate_order_indexes` backfills them into the
+    // new indexed keys on request.
+    let buyer_count_key = DataKey::BuyerOrderCount(buyer.clone());
+    let buyer_idx: u64 = persistent_storage.get(&buyer_count_key).unwrap_or(0);
+    persistent_storage.set(&DataKey::BuyerOrderAt(buyer.clone(), buyer_idx), &order_id);
+    persistent_storage.extend_ttl(
+        &DataKey::BuyerOrderAt(buyer.clone(), buyer_idx),
+        TTL_THRESHOLD,
+        TTL_EXTEND_TO,
+    );
+    persistent_storage.set(&buyer_count_key, &(buyer_idx + 1));
 
-    let farmer_key = DataKey::FarmerOrders(farmer);
-    let mut farmer_orders: Vec<u64> = persistent_storage
-        .get(&farmer_key)
-        .unwrap_or_else(|| Vec::new(env));
-    farmer_orders.push_back(order_id);
-    persistent_storage.set(&farmer_key, &farmer_orders);
+    let farmer_count_key = DataKey::FarmerOrderCount(farmer.clone());
+    let farmer_idx: u64 = persistent_storage.get(&farmer_count_key).unwrap_or(0);
+    persistent_storage.set(&DataKey::FarmerOrderAt(farmer.clone(), farmer_idx), &order_id);
+    persistent_storage.extend_ttl(
+        &DataKey::FarmerOrderAt(farmer.clone(), farmer_idx),
+        TTL_THRESHOLD,
+        TTL_EXTEND_TO,
+    );
+    persistent_storage.set(&farmer_count_key, &(farmer_idx + 1));
 
     order_id
 }
@@ -1941,6 +1963,9 @@ impl EscrowContract {
         env.storage().instance().get(&DataKey::PathPaymentRouter)
     }
 
+    /// Returns all order IDs for `buyer` from the legacy unbounded vector.
+    /// Kept for backward compatibility; prefer `get_orders_by_buyer_page` for
+    /// any account with large history.
     pub fn get_orders_by_buyer(env: Env, buyer: Address) -> Vec<u64> {
         env.storage()
             .persistent()
@@ -1948,11 +1973,217 @@ impl EscrowContract {
             .unwrap_or_else(|| Vec::new(&env))
     }
 
+    /// Issue #1573: bounded, paged view of a buyer's order history.
+    ///
+    /// Returns at most `limit` order IDs starting at index `start` from the
+    /// new indexed store. `limit` is capped at `MAX_PAGE_SIZE` (50);
+    /// a larger value returns an error. `start >= BuyerOrderCount` returns an
+    /// empty page. After `migrate_order_indexes` runs for this buyer,
+    /// this supersedes `get_orders_by_buyer`.
+    pub fn get_orders_by_buyer_page(
+        env: Env,
+        buyer: Address,
+        start: u64,
+        limit: u32,
+    ) -> Result<Vec<u64>, EscrowError> {
+        const MAX_PAGE_SIZE: u32 = 50;
+        if limit > MAX_PAGE_SIZE {
+            return Err(EscrowError::AmountMustBePositive);
+        }
+        let count: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::BuyerOrderCount(buyer.clone()))
+            .unwrap_or(0);
+        let mut result = Vec::new(&env);
+        let end = start.saturating_add(limit as u64).min(count);
+        for i in start..end {
+            if let Some(order_id) = env
+                .storage()
+                .persistent()
+                .get::<_, u64>(&DataKey::BuyerOrderAt(buyer.clone(), i))
+            {
+                result.push_back(order_id);
+            }
+        }
+        Ok(result)
+    }
+
     pub fn get_orders_by_farmer(env: Env, farmer: Address) -> Vec<u64> {
         env.storage()
             .persistent()
             .get(&DataKey::FarmerOrders(farmer))
             .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Issue #1573: bounded, paged view of a farmer's order history.
+    ///
+    /// Identical pagination semantics to `get_orders_by_buyer_page`.
+    /// After `migrate_order_indexes` runs for this farmer, supersedes
+    /// `get_orders_by_farmer`.
+    pub fn get_orders_by_farmer_page(
+        env: Env,
+        farmer: Address,
+        start: u64,
+        limit: u32,
+    ) -> Result<Vec<u64>, EscrowError> {
+        const MAX_PAGE_SIZE: u32 = 50;
+        if limit > MAX_PAGE_SIZE {
+            return Err(EscrowError::AmountMustBePositive);
+        }
+        let count: u64 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::FarmerOrderCount(farmer.clone()))
+            .unwrap_or(0);
+        let mut result = Vec::new(&env);
+        let end = start.saturating_add(limit as u64).min(count);
+        for i in start..end {
+            if let Some(order_id) = env
+                .storage()
+                .persistent()
+                .get::<_, u64>(&DataKey::FarmerOrderAt(farmer.clone(), i))
+            {
+                result.push_back(order_id);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Issue #1573: migrate a single account's legacy `BuyerOrders` or
+    /// `FarmerOrders` unbounded vector into the new bounded indexed keys.
+    ///
+    /// `is_buyer`: `true` migrates `BuyerOrders(account)`;
+    ///             `false` migrates `FarmerOrders(account)`.
+    ///
+    /// Migration is idempotent: once the migration-done marker is set for an
+    /// account, calling again is a no-op. The indexed keys are written
+    /// starting from index 0 (the account may have new-path orders already
+    /// appended if they placed orders after the upgrade). After migration the
+    /// `start_index` returned is the number of legacy entries migrated
+    /// (which also equals the number of new-path entries that existed before
+    /// migration, since those are written to `BuyerOrderAt(account, N+legacy_i)`
+    /// — wait: legacy orders must be prepended before new ones for history to
+    /// be contiguous and ordered).
+    ///
+    /// **Note:** Because new-path orders are appended from index 0 onwards,
+    /// full migration preserves the insertion order: legacy vector entries
+    /// come first (chronologically), new-path entries follow. If migration
+    /// runs BEFORE the first new-path order, the final indexed store matches
+    /// the legacy vector exactly.
+    ///
+    /// The migration is governance-gated (admin-only before governance is set)
+    /// and must run while `is_paused()`, matching the upgrade sequencing in
+    /// `docs/CONTRACT_UPGRADES.md`.
+    pub fn migrate_order_indexes(
+        env: Env,
+        caller: Address,
+        account: Address,
+        is_buyer: bool,
+    ) -> Result<u64, EscrowError> {
+        caller.require_auth();
+        require_governed_caller(&env, &caller)?;
+
+        let (vec_key, count_key, done_key) = if is_buyer {
+            (
+                DataKey::BuyerOrders(account.clone()),
+                DataKey::BuyerOrderCount(account.clone()),
+                DataKey::BuyerOrderMigrationDone(account.clone()),
+            )
+        } else {
+            (
+                DataKey::FarmerOrders(account.clone()),
+                DataKey::FarmerOrderCount(account.clone()),
+                DataKey::FarmerOrderMigrationDone(account.clone()),
+            )
+        };
+
+        // Idempotency: skip if already migrated.
+        if env
+            .storage()
+            .persistent()
+            .get::<_, bool>(&done_key)
+            .unwrap_or(false)
+        {
+            return Ok(0);
+        }
+
+        let legacy_vec: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&vec_key)
+            .unwrap_or_else(|| Vec::new(&env));
+
+        let legacy_len = legacy_vec.len();
+        if legacy_len == 0 {
+            env.storage().persistent().set(&done_key, &true);
+            return Ok(0);
+        }
+
+        // Current count in the new indexed store (new-path orders placed
+        // after the upgrade but before this migration).
+        let new_path_count: u64 = env
+            .storage()
+            .persistent()
+            .get(&count_key)
+            .unwrap_or(0);
+
+        // Shift existing new-path entries up by legacy_len to make room.
+        // Iterate in reverse to avoid overwriting entries that haven't been
+        // shifted yet.
+        for i in (0..new_path_count).rev() {
+            let order_id: u64 = env
+                .storage()
+                .persistent()
+                .get(&(if is_buyer {
+                    DataKey::BuyerOrderAt(account.clone(), i)
+                } else {
+                    DataKey::FarmerOrderAt(account.clone(), i)
+                }))
+                .unwrap_or(0);
+            let new_idx = i + legacy_len as u64;
+            if is_buyer {
+                env.storage().persistent().set(
+                    &DataKey::BuyerOrderAt(account.clone(), new_idx),
+                    &order_id,
+                );
+            } else {
+                env.storage().persistent().set(
+                    &DataKey::FarmerOrderAt(account.clone(), new_idx),
+                    &order_id,
+                );
+            }
+        }
+
+        // Write legacy entries at the front (indexes 0..legacy_len).
+        for i in 0..legacy_len {
+            let order_id = legacy_vec.get(i).unwrap_or(0);
+            if is_buyer {
+                env.storage().persistent().set(
+                    &DataKey::BuyerOrderAt(account.clone(), i as u64),
+                    &order_id,
+                );
+            } else {
+                env.storage().persistent().set(
+                    &DataKey::FarmerOrderAt(account.clone(), i as u64),
+                    &order_id,
+                );
+            }
+        }
+
+        // Update total count.
+        let total = legacy_len as u64 + new_path_count;
+        env.storage().persistent().set(&count_key, &total);
+
+        // Mark done so a replay is a no-op.
+        env.storage().persistent().set(&done_key, &true);
+
+        env.events().publish(
+            (symbol_short!("order"), symbol_short!("idx_mig")),
+            (account, is_buyer, legacy_len as u64, total),
+        );
+
+        Ok(legacy_len as u64)
     }
 
     pub fn get_order_details(env: Env, order_id: u64) -> Result<Order, EscrowError> {

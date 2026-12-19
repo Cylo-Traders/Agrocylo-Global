@@ -1,7 +1,9 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef } from 'react';
-import type { Message, Conversation, TypingIndicator } from '../types/messaging';
+import { normalizeParticipantId, type Message, type Conversation } from '../types/messaging';
+import { getAccessToken, AUTH_TOKEN_CHANGED_EVENT } from '../lib/authToken';
+import { useWallet } from './useWallet';
 import {
   messagingSocket,
   fetchConversations,
@@ -16,6 +18,8 @@ import {
 } from '../services/messagingService';
 
 export function useMessaging(conversationId?: string) {
+  const { address, authenticated } = useWallet();
+  const currentUserId = address ? normalizeParticipantId(address) : '';
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -39,36 +43,42 @@ export function useMessaging(conversationId?: string) {
   }, [isLoading]);
 
   const loadConversations = useCallback(async () => {
+    if (!authenticated || !address) {
+      setConversations([]);
+      return;
+    }
     try {
       const data = await fetchConversations();
       setConversations(data);
+      setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load conversations');
     }
-  }, []);
+  }, [address, authenticated]);
+
+  useEffect(() => {
+    const syncSocket = () => {
+      const token = getAccessToken();
+      if (authenticated && address && token) messagingSocket.connect(token);
+      else messagingSocket.disconnect();
+    };
+    syncSocket();
+    window.addEventListener(AUTH_TOKEN_CHANGED_EVENT, syncSocket);
+    return () => {
+      window.removeEventListener(AUTH_TOKEN_CHANGED_EVENT, syncSocket);
+      messagingSocket.disconnect();
+    };
+  }, [address, authenticated]);
 
   // Load Conversations + socket for conversation list (stable, not dependent on message loading)
   useEffect(() => {
     void loadConversations();
-
-    const unsubNew = messagingSocket.on('new_conversation', (conv: Conversation) => {
-      setConversations(prev => [conv, ...prev]);
-    });
-
-    const unsubUpdate = messagingSocket.on('conversation_updated', (conv: Conversation) => {
-      setConversations(prev => prev.map(c => c.id === conv.id ? conv : c));
-    });
-
-    return () => {
-      unsubNew();
-      unsubUpdate();
-    };
   }, [loadConversations]);
 
   // Conversation-scoped history + subscriptions
   // Resets only when conversation identity changes; stable while loading toggles
   useEffect(() => {
-    if (!conversationId) {
+    if (!conversationId || !authenticated || !address) {
       setMessages([]);
       cursorRef.current = undefined;
       setHasMore(false);
@@ -135,7 +145,7 @@ export function useMessaging(conversationId?: string) {
     // Handle mark-as-read failures without unhandled promises
     void markAsRead(requestedConversationId).catch(() => {});
 
-    const unsubMessage = messagingSocket.on('new_message', (msg: Message) => {
+    const unsubMessage = messagingSocket.on('message.received', (msg: Message) => {
       if (msg.conversationId === requestedConversationId) {
         setMessages(prev => {
           if (prev.some(m => m.id === msg.id)) return prev;
@@ -145,30 +155,26 @@ export function useMessaging(conversationId?: string) {
       }
     });
 
-    const unsubEdit = messagingSocket.on('message_edited', (msg: Message) => {
+    const unsubEdit = messagingSocket.on('message.edited', (msg: Message) => {
       if (msg.conversationId === requestedConversationId) {
         setMessages(prev => prev.map(m => m.id === msg.id ? msg : m));
       }
     });
 
-    const unsubDelete = messagingSocket.on('message_deleted', ({ messageId }: { messageId: string }) => {
-      setMessages(prev => prev.filter(m => m.id !== messageId));
-    });
-
-    const unsubReaction = messagingSocket.on('reaction_added', (msg: Message) => {
-      if (msg.conversationId === requestedConversationId) {
-        setMessages(prev => prev.map(m => m.id === msg.id ? msg : m));
+    const unsubDelete = messagingSocket.on('message.deleted', ({ id, conversationId: deletedConversationId }: { id: string; conversationId: string }) => {
+      if (deletedConversationId === requestedConversationId) {
+        setMessages(prev => prev.filter(m => m.id !== id));
       }
     });
 
-    const unsubTyping = messagingSocket.on('typing', (indicator: TypingIndicator) => {
-      if (indicator.conversationId === requestedConversationId) {
+    const unsubTyping = messagingSocket.on('message.typing', (event: { conversationId: string; walletAddress: string; isTyping: boolean }) => {
+      if (event.conversationId === requestedConversationId && normalizeParticipantId(event.walletAddress) !== currentUserId) {
         setTypingUsers(prev => {
           const next = new Set(prev);
-          if (indicator.isTyping) {
-            next.add(indicator.userId);
+          if (event.isTyping) {
+            next.add(normalizeParticipantId(event.walletAddress));
           } else {
-            next.delete(indicator.userId);
+            next.delete(normalizeParticipantId(event.walletAddress));
           }
           return next;
         });
@@ -185,14 +191,13 @@ export function useMessaging(conversationId?: string) {
       unsubMessage();
       unsubEdit();
       unsubDelete();
-      unsubReaction();
       unsubTyping();
       if (typingTimerRef.current) {
         clearTimeout(typingTimerRef.current);
         typingTimerRef.current = undefined;
       }
     };
-  }, [conversationId]);
+  }, [address, authenticated, conversationId, currentUserId]);
 
   const loadMore = useCallback(() => {
     const cid = activeConversationIdRef.current;
@@ -242,12 +247,8 @@ export function useMessaging(conversationId?: string) {
     if (!conversationId) return;
     
     try {
-      const msg = await sendMessage(
-        conversationId,
-        content,
-        file ? 'file' : 'text',
-        file
-      );
+      if (file) throw new Error('File attachments are not supported by the messaging API.');
+      const msg = await sendMessage(conversationId, content);
       setMessages(prev => {
         if (prev.some(m => m.id === msg.id)) return prev;
         return [...prev, msg];
@@ -298,18 +299,18 @@ export function useMessaging(conversationId?: string) {
       // Optimistic update
       setMessages(prev => prev.map(m => {
         if (m.id !== messageId) return m;
-        const hasReaction = m.reactions.some(r => r.userId === 'current-user' && r.emoji === emoji);
+        const hasReaction = m.reactions.some(r => normalizeParticipantId(r.userId) === currentUserId && r.emoji === emoji);
         return {
           ...m,
           reactions: hasReaction
-            ? m.reactions.filter(r => !(r.userId === 'current-user' && r.emoji === emoji))
-            : [...m.reactions, { userId: 'current-user', emoji }],
+            ? m.reactions.filter(r => !(normalizeParticipantId(r.userId) === currentUserId && r.emoji === emoji))
+            : [...m.reactions, { userId: address ?? '', emoji }],
         };
       }));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to react');
     }
-  }, [conversationId]);
+  }, [address, conversationId, currentUserId]);
 
   // Search 
 
@@ -320,7 +321,7 @@ export function useMessaging(conversationId?: string) {
       return await searchMessages(conversationId, query);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Search failed');
-      return [];
+      throw err;
     }
   }, [conversationId]);
 

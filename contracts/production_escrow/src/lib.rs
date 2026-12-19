@@ -32,7 +32,7 @@
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, BytesN, Env,
-    Map, Symbol, Vec,
+    Map, String, Symbol, Vec,
 };
 
 // ---------------------------------------------------------------------------
@@ -385,6 +385,9 @@ pub enum DataKey {
     MaxActiveCampaigns,
     /// Issue #1286: count of campaigns occupying active capacity.
     ActiveCampaignCount,
+    /// Issue #1572: batch_id minted in the registry for a campaign's harvest,
+    /// so `confirm_order` can link orders to that batch.
+    CampaignBatchId(u64),
 }
 
 /// Current on-chain storage layout version (Issue #757). Bump when a stored
@@ -1086,8 +1089,38 @@ impl ProductionEscrowContract {
         save_campaign(&env, &campaign);
         env.events().publish(
             (t_campaign(), symbol_short!("harvest")),
-            (campaign_id, farmer),
+            (campaign_id, farmer.clone()),
         );
+
+        // Issue #1572: mint a provenance batch in the registry (best-effort).
+        // If a registry is configured, record harvest metadata and store the
+        // resulting batch_id so `confirm_order` can link orders to it.
+        // A registry failure does not roll back the harvest — provenance is
+        // observability, not a fund-safety invariant.
+        if let Some(registry) = env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::RegistryContract)
+        {
+            let harvest_date = env.ledger().timestamp();
+            // Use total_raised as the quantity proxy (token base units).
+            // A future Campaign field can supply an explicit crop quantity.
+            let crop_label = String::from_str(&env, "harvest");
+            if let Ok(batch_id) = registry_client::mint_batch(
+                &env,
+                &registry,
+                campaign_id,
+                &farmer,
+                crop_label,
+                harvest_date,
+                campaign.total_raised,
+            ) {
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::CampaignBatchId(campaign_id), &batch_id);
+            }
+        }
+
         Ok(())
     }
 
@@ -2003,6 +2036,25 @@ impl ProductionEscrowContract {
             env.events()
                 .publish((t_order(), symbol_short!("fee_col")), (order_id, order.fee));
         }
+
+        // Issue #1572: link this order to the campaign's harvest batch in the
+        // registry (best-effort). Only attempted if the campaign already has a
+        // batch_id stored from `mark_harvest`. A registry failure does not
+        // roll back the confirmation.
+        if let Some(registry) = env
+            .storage()
+            .instance()
+            .get::<_, Address>(&DataKey::RegistryContract)
+        {
+            if let Some(batch_id) = env
+                .storage()
+                .persistent()
+                .get::<_, u64>(&DataKey::CampaignBatchId(order.campaign_id))
+            {
+                let _ = registry_client::link_batch_to_order(&env, &registry, batch_id, order_id);
+            }
+        }
+
         Ok(())
     }
 
@@ -2668,7 +2720,7 @@ impl ProductionEscrowContract {
 
 /// Minimal registry contract client for cross-contract calls.
 mod registry_client {
-    use soroban_sdk::{Address, Env, IntoVal, Symbol, Val, Vec};
+    use soroban_sdk::{Address, Env, IntoVal, String, Symbol, Val, Vec};
 
     pub fn register_campaign(
         env: &Env,
@@ -2685,6 +2737,55 @@ mod registry_client {
         args.push_back(linked_escrow_order_id.into_val(env));
         let _: () = env.invoke_contract(registry, &func, args);
         Ok(())
+    }
+
+    /// Issue #1572: mint a harvest batch in the registry, returning the new
+    /// batch_id. Best-effort: if the registry is not configured, returns `None`.
+    /// Uses `try_invoke_contract` so a registry failure is surfaced as an
+    /// `Err` rather than a trap, allowing the caller to decide whether to
+    /// propagate or ignore it.
+    pub fn mint_batch(
+        env: &Env,
+        registry: &Address,
+        campaign_id: u64,
+        farmer: &Address,
+        crop: String,
+        harvest_date: u64,
+        quantity: i128,
+    ) -> Result<u64, ()> {
+        let func = Symbol::new(env, "mint_batch");
+        let mut args: Vec<Val> = Vec::new(env);
+        args.push_back(env.current_contract_address().into_val(env));
+        args.push_back(campaign_id.into_val(env));
+        args.push_back(farmer.clone().into_val(env));
+        args.push_back(crop.into_val(env));
+        args.push_back(harvest_date.into_val(env));
+        args.push_back(quantity.into_val(env));
+        use soroban_sdk::Error as HostError;
+        match env.try_invoke_contract::<u64, HostError>(registry, &func, args) {
+            Ok(Ok(batch_id)) => Ok(batch_id),
+            _ => Err(()),
+        }
+    }
+
+    /// Issue #1572: link an order to a batch in the registry. Best-effort:
+    /// a failure is silently ignored so it does not block order confirmation.
+    pub fn link_batch_to_order(
+        env: &Env,
+        registry: &Address,
+        batch_id: u64,
+        order_id: u64,
+    ) -> Result<(), ()> {
+        let func = Symbol::new(env, "link_batch_to_order");
+        let mut args: Vec<Val> = Vec::new(env);
+        args.push_back(env.current_contract_address().into_val(env));
+        args.push_back(batch_id.into_val(env));
+        args.push_back(order_id.into_val(env));
+        use soroban_sdk::Error as HostError;
+        match env.try_invoke_contract::<(), HostError>(registry, &func, args) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(()),
+        }
     }
 }
 

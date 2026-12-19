@@ -75,6 +75,8 @@ pub enum GovernanceError {
     NotSelfGoverned = 40,
     AlreadyPaused = 41,
     NotPaused = 42,
+
+    NotAdmin = 50,
 }
 
 // ---------------------------------------------------------------------------
@@ -152,7 +154,8 @@ pub enum DataKey {
     Guardian,
     Paused,
     SchemaVersion,
-    ActiveVotingCount,
+    /// Set of approved target contract addresses for cross-contract proposals (Issue #1566).
+    ApprovedTargets,
 }
 
 /// Current on-chain storage layout version. Bump when a stored `#[contracttype]`
@@ -271,6 +274,7 @@ impl GovernanceContract {
         }
         bump_instance(&env);
 
+        let voter_clone = voter.clone();
         let key = DataKey::VoterWeight(voter);
         let prev: u64 = env.storage().instance().get(&key).unwrap_or(0);
         let total: u64 = env
@@ -283,10 +287,19 @@ impl GovernanceContract {
             .and_then(|t| t.checked_add(weight))
             .ok_or(GovernanceError::InvalidWeight)?;
 
+        let prev_weight = prev;
         env.storage().instance().set(&key, &weight);
         env.storage()
             .instance()
             .set(&DataKey::TotalWeight, &new_total);
+
+        // Issue #1574: emit a versioned event so off-chain indexers can
+        // reconstruct every voter-weight change. Emitted after the state
+        // write succeeds to satisfy "event only after state change".
+        env.events().publish(
+            (t_governance(), symbol_short!("wt_set")),
+            (EVENT_SCHEMA_VERSION, voter_clone, prev_weight, weight, new_total),
+        );
         Ok(())
     }
 
@@ -421,8 +434,9 @@ impl GovernanceContract {
         Ok(id)
     }
 
-    /// Issue #852: Validate cross-contract proposal target and function.
-    /// Allowlist: known governance-gated parameter changes + upgrades on any contract.
+    /// Issue #852 / #1566: Validate cross-contract proposal target and function.
+    /// Target must be in the approved-targets set; function must be a known
+    /// governance-gated entrypoint.
     fn validate_proposal_target(
         env: &Env,
         target: &Address,
@@ -432,10 +446,15 @@ impl GovernanceContract {
         if *target == env.current_contract_address() {
             return Ok(());
         }
-        // For cross-contract, only allow the known governance-gated functions.
-        // `Symbol` has no `to_string` in `no_std` Soroban — compare against
-        // interned symbols directly, the same way `create_proposal` derives
-        // the proposal kind from `function_name`.
+        // Check target is a known approved contract.
+        let approved: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::ApprovedTargets)
+            .unwrap_or_else(|| Vec::new(env));
+        if !approved.contains(target) {
+            return Err(GovernanceError::InvalidConfig);
+        }
         let allowed = *func == Symbol::new(env, "set_fee_config")
             || *func == Symbol::new(env, "set_supported_tokens")
             || *func == Symbol::new(env, "update_supported_tokens")
@@ -691,6 +710,11 @@ impl GovernanceContract {
                 .ok_or(GovernanceError::InvalidConfig)?
                 .into_val(env);
             env.storage().instance().set(&DataKey::Guardian, &guardian);
+            // Issue #1574: emit guardian change event after state write.
+            env.events().publish(
+                (t_governance(), symbol_short!("grd_set")),
+                (EVENT_SCHEMA_VERSION, guardian),
+            );
             Ok(())
         } else if *function_name == Symbol::new(env, "unpause") {
             if !env
@@ -718,6 +742,11 @@ impl GovernanceContract {
                     .instance()
                     .set(&DataKey::SchemaVersion, &CURRENT_SCHEMA_VERSION);
             }
+            // Issue #1574: emit migration event after state write.
+            env.events().publish(
+                (t_governance(), symbol_short!("migrated")),
+                (EVENT_SCHEMA_VERSION, stored, CURRENT_SCHEMA_VERSION),
+            );
             Ok(())
         } else {
             Err(GovernanceError::InvalidConfig)
@@ -809,6 +838,44 @@ impl GovernanceContract {
         load_proposal(&env, proposal_id)
     }
 
+    pub fn get_proposal_count(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::ProposalCount)
+            .unwrap_or(0)
+    }
+
+    pub fn list_proposals(
+        env: Env,
+        start: u64,
+        limit: u64,
+    ) -> Result<Vec<Proposal>, GovernanceError> {
+        let max_limit: u64 = 50;
+        if limit == 0 || limit > max_limit {
+            return Err(GovernanceError::InvalidConfig);
+        }
+        let count: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProposalCount)
+            .unwrap_or(0);
+        let mut result: Vec<Proposal> = Vec::new(&env);
+        let end = count.min(start.saturating_add(limit));
+        for id in start..=end {
+            if id == 0 {
+                continue;
+            }
+            if let Some(p) = env
+                .storage()
+                .persistent()
+                .get::<_, Proposal>(&DataKey::Proposal(id))
+            {
+                result.push_back(p);
+            }
+        }
+        Ok(result)
+    }
+
     pub fn get_voter_weight(env: Env, voter: Address) -> u64 {
         voter_weight(&env, &voter)
     }
@@ -840,6 +907,24 @@ impl GovernanceContract {
 
     pub fn get_guardian(env: Env) -> Option<Address> {
         env.storage().instance().get(&DataKey::Guardian)
+    }
+
+    /// Register the set of approved target contract addresses for cross-contract proposals.
+    /// Admin-only. Replaces the full set on each call (Issue #1566).
+    pub fn set_approved_targets(
+        env: Env,
+        caller: Address,
+        targets: Vec<Address>,
+    ) -> Result<(), GovernanceError> {
+        caller.require_auth();
+        let admin = read_admin(&env)?;
+        if caller != admin {
+            return Err(GovernanceError::NotAdmin);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::ApprovedTargets, &targets);
+        Ok(())
     }
 }
 
