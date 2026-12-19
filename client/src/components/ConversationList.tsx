@@ -1,8 +1,9 @@
 import React from 'react';
-import type { Conversation } from '../types/messaging';
+import { normalizeParticipantId, type Conversation } from '../types/messaging';
 
 interface ConversationListProps {
   conversations: Conversation[];
+  currentUserId: string;
   activeId?: string;
   onSelect: (id: string) => void;
   onArchive?: (id: string) => void;
@@ -11,6 +12,7 @@ interface ConversationListProps {
 
 export default function ConversationList({
   conversations,
+  currentUserId,
   activeId,
   onSelect,
   onArchive,
@@ -45,7 +47,11 @@ export default function ConversationList({
           </div>
         ) : (
           conversations.map((conv) => {
-            const otherParticipant = conv.participants.find(p => p.id !== 'current-user');
+            const otherParticipant = currentUserId
+              ? conv.participants.find(
+                  (participant) => normalizeParticipantId(participant.id) !== currentUserId,
+                )
+              : undefined;
             const isActive = conv.id === activeId;
             const isUnread = conv.unreadCount > 0;
 
@@ -99,8 +105,8 @@ export default function ConversationList({
                           </svg>
                         </span>
                       )}
-                      {otherParticipant?.role === 'seller' && (
-                        <span className="px-1.5 py-0.5 bg-green-100 text-green-700 text-xs rounded">Seller</span>
+                      {otherParticipant?.role === 'farmer' && (
+                        <span className="px-1.5 py-0.5 bg-green-100 text-green-700 text-xs rounded">Farmer</span>
                       )}
                     </div>
                   </div>

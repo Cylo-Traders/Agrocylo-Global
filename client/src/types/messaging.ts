@@ -1,10 +1,9 @@
 export interface User {
   id: string;
   name: string;
-  avatar: string;
-  role: 'buyer' | 'seller' | 'admin';
-  isOnline: boolean;
-  lastSeen: Date;
+  role: 'buyer' | 'seller' | 'admin' | 'farmer' | 'investor';
+  isOnline?: boolean;
+  lastSeen?: Date;
 }
 
 export interface Message {
@@ -31,6 +30,9 @@ export interface Reaction {
 
 export interface Conversation {
   id: string;
+  campaignId: string;
+  farmerAddress: string;
+  investorAddress: string;
   participants: User[];
   lastMessage?: Message;
   unreadCount: number;
@@ -58,4 +60,8 @@ export interface NotificationPayload {
     conversationId: string;
     messageId: string;
   };
+}
+
+export function normalizeParticipantId(participantId: string): string {
+  return participantId.toLowerCase();
 }

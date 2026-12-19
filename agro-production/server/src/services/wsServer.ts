@@ -5,6 +5,7 @@ import jwt from 'jsonwebtoken';
 import logger from '../config/logger.js';
 import { config } from '../config/index.js';
 import { HANDOFF_AUDIENCE } from './walletAuthService.js';
+import { prisma } from '../db/client.js';
 
 /**
  * Versioned WebSocket event types. All emitted events conform to WsEventEnvelope,
@@ -31,6 +32,7 @@ export type WsEventType =
   | 'message.received'
   | 'message.edited'
   | 'message.deleted'
+  | 'message.typing'
   | 'conversation.blocked'
   // Issue #1257: live quantity update for the Group Orders page.
   // Payload shape: { orderId: string; currentQuantity: number }.
@@ -47,6 +49,12 @@ export interface WsEventEnvelope<T = unknown> {
 interface AuthMessage {
   type: 'auth';
   token: string;
+}
+
+interface TypingMessage {
+  type: 'typing';
+  conversationId: string;
+  isTyping: boolean;
 }
 
 interface ClientSocket {
@@ -80,7 +88,7 @@ export class WsServer {
       this.clientQueues.set(socket, []);
 
       socket.on('message', (data: RawData) => {
-        this.handleClientMessage(socket, data);
+        void this.handleClientMessage(socket, data);
       });
 
       socket.on('close', () => {
@@ -100,7 +108,7 @@ export class WsServer {
     });
   }
 
-  private handleClientMessage(socket: WebSocket, data: RawData): void {
+  private async handleClientMessage(socket: WebSocket, data: RawData): Promise<void> {
     let parsed: unknown;
     try {
       const raw = Array.isArray(data)
@@ -115,12 +123,43 @@ export class WsServer {
       return;
     }
 
-    const msg = parsed as AuthMessage;
-    if (msg.type !== 'auth' || !msg.token) return;
-
     const client = this.clientMetadata.get(socket);
     if (!client) return;
+    if (typeof parsed !== 'object' || parsed === null) {
+      socket.close(4001, 'Bad Request');
+      return;
+    }
 
+    const msg = parsed as AuthMessage | TypingMessage;
+    if (msg.type === 'typing') {
+      if (!client.walletAddress || !msg.conversationId || typeof msg.isTyping !== 'boolean') return;
+      try {
+        const conversation = await prisma.conversation.findUnique({
+          where: { id: msg.conversationId },
+        });
+        if (!conversation) return;
+        const wallet = client.walletAddress.toLowerCase();
+        const otherParty =
+          conversation.farmerAddress.toLowerCase() === wallet
+            ? conversation.investorAddress
+            : conversation.investorAddress.toLowerCase() === wallet
+              ? conversation.farmerAddress
+              : null;
+        if (!otherParty) return;
+        this.sendTo(otherParty, 'message.typing', {
+          conversationId: msg.conversationId,
+          walletAddress: client.walletAddress,
+          isTyping: msg.isTyping,
+        });
+      } catch (error) {
+        logger.warn('Unable to deliver WebSocket typing indicator', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return;
+    }
+
+    if (msg.type !== 'auth' || !msg.token) return;
     try {
       const payload = jwt.verify(msg.token, config.jwtSecret) as {
         walletAddress?: string;

@@ -7,6 +7,13 @@ export const AUTH_TOKEN_STORAGE_KEY = "agrocylo:access-token";
 export const REFRESH_TOKEN_STORAGE_KEY = "agrocylo:refresh-token";
 export const AUTH_WALLET_STORAGE_KEY = "agrocylo:session-wallet";
 export const AUTH_EXPIRED_EVENT = "agrocylo:auth-expired";
+export const AUTH_TOKEN_CHANGED_EVENT = "agrocylo:auth-token-changed";
+
+function notifyTokenChanged(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(AUTH_TOKEN_CHANGED_EVENT));
+  }
+}
 
 export function getAccessToken(): string | null {
   if (typeof window === "undefined") return null;
@@ -20,6 +27,7 @@ export function setAccessToken(token: string | null): void {
   } else {
     window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
   }
+  notifyTokenChanged();
 }
 
 export function getRefreshToken(): string | null {
@@ -40,6 +48,7 @@ export function setSessionTokens(accessToken: string, refreshToken: string): voi
   if (typeof window === "undefined") return;
   window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, accessToken);
   window.localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, refreshToken);
+  notifyTokenChanged();
 }
 
 export function setAuthSession(
@@ -51,6 +60,7 @@ export function setAuthSession(
   window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, accessToken);
   window.localStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, refreshToken);
   window.localStorage.setItem(AUTH_WALLET_STORAGE_KEY, walletAddress);
+  notifyTokenChanged();
 }
 
 export function clearAuthSession(): void {
@@ -58,6 +68,7 @@ export function clearAuthSession(): void {
   window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
   window.localStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY);
   window.localStorage.removeItem(AUTH_WALLET_STORAGE_KEY);
+  notifyTokenChanged();
 }
 
 export function hasValidAccessToken(walletAddress: string): boolean {

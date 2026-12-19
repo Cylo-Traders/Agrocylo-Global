@@ -11,6 +11,8 @@ export default defineConfig({
     // ReactCurrentDispatcher to be null and all hook calls to throw.
     dedupe: ['react', 'react-dom', 'react/jsx-runtime'],
     alias: {
+      react: path.resolve(__dirname, 'node_modules/react'),
+      'react-dom': path.resolve(__dirname, 'node_modules/react-dom'),
       'next/link': path.resolve(__dirname, './__mocks__/next-link.tsx'),
       'next/navigation': path.resolve(__dirname, './__mocks__/next-navigation.ts'),
     },
