@@ -33,6 +33,7 @@ import { StatCard } from "@/components/shared/stat-card";
 import { PageHeader } from "@/components/shared/page-header";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { DashboardReadinessGate } from "@/components/DashboardReadinessGate";
+import { transactionExplorerUrl } from "@/services/stellar/explorer";
 import { useMyProducts } from "@/hooks/queries/useProducts";
 import {
   buildMonthlyOrderBuckets,
@@ -122,7 +123,7 @@ function PendingIndexRow({ txHash }: { txHash?: string }) {
         <p className="text-muted-foreground text-xs">
           {txHash ? (
             <a
-              href={`https://stellar.expert/explorer/testnet/tx/${txHash}`}
+              href={transactionExplorerUrl(txHash)}
               target="_blank"
               rel="noreferrer"
               className="underline"
