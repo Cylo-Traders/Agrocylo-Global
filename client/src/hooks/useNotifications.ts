@@ -90,6 +90,7 @@ export function useNotifications({
 }: UseNotificationsOptions): UseNotificationsResult {
   const [all, setAll] = useState<OrderEventNotification[]>([]);
   const [total, setTotal] = useState(0);
+  const [unreadTotal, setUnreadTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -126,6 +127,12 @@ export function useNotifications({
         // Contract validation: listNotifications already throws if total is not a finite number,
         // so we cannot silently set total to undefined
         setTotal(data.total);
+        const unread = await listNotifications(walletAddress, {
+          unreadOnly: true,
+          page: 1,
+          pageSize: 1,
+        });
+        setUnreadTotal(unread.total);
         setPage(p);
       } catch (e) {
         setError(e instanceof Error ? e.message : "Unknown error");
@@ -151,7 +158,7 @@ export function useNotifications({
     return true;
   });
 
-  const unreadCount = all.filter((n) => !n.isRead).length;
+  const unreadCount = unreadTotal;
   const hasNextPage = all.length < total;
 
   const loadNextPage = useCallback(async () => {
@@ -165,6 +172,8 @@ export function useNotifications({
       try {
         await markNotificationsRead(walletAddress, ids);
         setAll((prev) => prev.map((n) => (ids.includes(n.id) ? { ...n, isRead: true } : n)));
+        const changed = all.filter((n) => ids.includes(n.id) && !n.isRead).length;
+        setUnreadTotal((count) => Math.max(0, count - changed));
       } catch (e) {
         setError(e instanceof Error ? e.message : "Failed to mark as read");
         throw e;
@@ -183,9 +192,11 @@ export function useNotifications({
       if (!walletAddress) return;
       const prevAll = all;
       const prevTotal = total;
+      const wasUnread = prevAll.some((n) => n.id === id && !n.isRead);
       // Optimistic update
       setAll((prev) => prev.filter((n) => n.id !== id));
       setTotal((t) => Math.max(0, t - 1));
+      if (wasUnread) setUnreadTotal((count) => Math.max(0, count - 1));
       setError(null);
       try {
         await deleteNotificationById(walletAddress, id);
@@ -193,6 +204,7 @@ export function useNotifications({
         // Rollback on failure; keep item visible with actionable error
         setAll(prevAll);
         setTotal(prevTotal);
+        if (wasUnread) setUnreadTotal((count) => count + 1);
         const message = e instanceof Error ? e.message : "Failed to delete notification";
         setError(message);
         throw e;
@@ -209,6 +221,7 @@ export function useNotifications({
     // Optimistic: clear visible page; real scope is all notifications for wallet on server
     setAll([]);
     setTotal(0);
+    setUnreadTotal(0);
     setError(null);
     try {
       await clearAllNotifications(walletAddress);
@@ -217,6 +230,7 @@ export function useNotifications({
       // Rollback – refresh does not resurrect falsely deleted items because we restore prev state
       setAll(prevAll);
       setTotal(prevTotal);
+      setUnreadTotal(prevAll.filter((n) => !n.isRead).length);
       const message = e instanceof Error ? e.message : "Failed to clear notifications";
       setError(message);
       throw e;
