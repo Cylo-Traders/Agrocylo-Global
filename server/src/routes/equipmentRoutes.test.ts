@@ -21,6 +21,17 @@ vi.mock('../config/database.js', () => ({
   },
 }));
 
+// Session stand-in: a request is authenticated when it sends x-test-wallet.
+vi.mock('../middleware/walletAuth.js', () => ({
+  requireWallet: (req: any, res: any, next: any) => {
+    const wallet = req.header('x-test-wallet');
+    if (!wallet) return res.status(401).json({ error: 'unauthorized' });
+    req.walletAddress = wallet;
+    next();
+  },
+  requireAnyRole: () => (_req: any, _res: any, next: any) => next(),
+}));
+
 describe('Equipment Marketplace routes (Issue #657)', () => {
   beforeEach(() => {
     vi.resetAllMocks();
@@ -42,7 +53,7 @@ describe('Equipment Marketplace routes (Issue #657)', () => {
 
     vi.mocked(prisma.equipmentListing.create).mockResolvedValue(mockListing as any);
 
-    const res = await request(app).post('/equipment/listings').send({
+    const res = await request(app).post('/equipment/listings').set('x-test-wallet', 'G999999999').send({
       ownerWallet: 'G999999999',
       title: 'Tractor Rental',
       listingType: 'EQUIPMENT_RENTAL',
@@ -79,7 +90,7 @@ describe('Equipment Marketplace routes (Issue #657)', () => {
 
     vi.mocked(prisma.equipmentRental.create).mockResolvedValue(mockRental as any);
 
-    const res = await request(app).post('/equipment/rent').send({
+    const res = await request(app).post('/equipment/rent').set('x-test-wallet', 'G888888888').send({
       listingId: 'el-1',
       renterWallet: 'G888888888',
       startDate: '2026-08-01',
@@ -152,7 +163,8 @@ describe('Equipment Marketplace routes (Issue #657)', () => {
       id: 'er-1',
       status: 'ACTIVE',
       depositAmount: 100.0,
-      listing: { currency: 'XLM' },
+      renterWallet: 'G888888888',
+      listing: { currency: 'XLM', ownerWallet: 'G999999999' },
     } as any);
 
     vi.mocked(prisma.equipmentRental.update).mockResolvedValue({
@@ -163,11 +175,91 @@ describe('Equipment Marketplace routes (Issue #657)', () => {
 
     const res = await request(app)
       .post('/equipment/rentals/er-1/return')
+      .set('x-test-wallet', 'G888888888')
       .send({ confirmCondition: true });
 
     expect(res.status).toBe(200);
     expect(res.body.rental.status).toBe('RETURNED');
     expect(res.body.rental.depositRefunded).toBe(true);
     expect(res.body.message).toContain('refunded');
+  });
+
+  describe('wallet authorization (#1545)', () => {
+    const rentBody = { listingId: 'el-1', startDate: '2026-08-01', endDate: '2026-08-05' };
+
+    function mockRentable() {
+      vi.mocked(prisma.equipmentListing.findUnique).mockResolvedValue({
+        id: 'el-1', isAvailable: true, listingType: 'EQUIPMENT_RENTAL', depositAmount: 100,
+      } as any);
+      vi.mocked(prisma.equipmentRental.findFirst).mockResolvedValue(null as any);
+      vi.mocked(prisma.equipmentRental.create).mockResolvedValue({ id: 'er-2' } as any);
+    }
+
+    function mockRental(overrides: Record<string, unknown> = {}) {
+      vi.mocked(prisma.equipmentRental.findUnique).mockResolvedValue({
+        id: 'er-1', status: 'ACTIVE', depositAmount: 100, renterWallet: 'GRENTER',
+        listing: { currency: 'XLM', ownerWallet: 'GLISTER' }, ...overrides,
+      } as any);
+      vi.mocked(prisma.equipmentRental.update).mockResolvedValue({ id: 'er-1', status: 'RETURNED' } as any);
+    }
+
+    it('rejects an anonymous rent request', async () => {
+      mockRentable();
+      const res = await request(app).post('/equipment/rent').send({ ...rentBody, renterWallet: 'GRENTER' });
+      expect(res.status).toBe(401);
+      expect(prisma.equipmentRental.create).not.toHaveBeenCalled();
+    });
+
+    it('rejects renting on behalf of another wallet', async () => {
+      mockRentable();
+      const res = await request(app).post('/equipment/rent').set('x-test-wallet', 'GRENTER')
+        .send({ ...rentBody, renterWallet: 'GOTHER' });
+      expect(res.status).toBe(403);
+      expect(prisma.equipmentRental.create).not.toHaveBeenCalled();
+    });
+
+    it('stores the session wallet as renter, matching case-insensitively', async () => {
+      mockRentable();
+      const res = await request(app).post('/equipment/rent').set('x-test-wallet', 'GRenter')
+        .send({ ...rentBody, renterWallet: 'grenter' });
+      expect(res.status).toBe(201);
+      expect(vi.mocked(prisma.equipmentRental.create).mock.calls[0][0].data.renterWallet).toBe('GRenter');
+    });
+
+    it('rejects an anonymous return request without changing the rental', async () => {
+      mockRental();
+      const res = await request(app).post('/equipment/rentals/er-1/return').send({});
+      expect(res.status).toBe(401);
+      expect(prisma.equipmentRental.update).not.toHaveBeenCalled();
+    });
+
+    it('rejects a stranger returning a rental', async () => {
+      mockRental();
+      const res = await request(app).post('/equipment/rentals/er-1/return').set('x-test-wallet', 'GSTRANGER').send({});
+      expect(res.status).toBe(403);
+      expect(prisma.equipmentRental.update).not.toHaveBeenCalled();
+    });
+
+    it('lets the renter return with the deposit confirmed', async () => {
+      mockRental();
+      const res = await request(app).post('/equipment/rentals/er-1/return').set('x-test-wallet', 'grenter').send({});
+      expect(res.status).toBe(200);
+    });
+
+    it('stops the renter from withholding the deposit', async () => {
+      mockRental();
+      const res = await request(app).post('/equipment/rentals/er-1/return').set('x-test-wallet', 'GRENTER')
+        .send({ confirmCondition: false });
+      expect(res.status).toBe(403);
+      expect(prisma.equipmentRental.update).not.toHaveBeenCalled();
+    });
+
+    it('lets the lister withhold the deposit, matching case-insensitively', async () => {
+      mockRental();
+      const res = await request(app).post('/equipment/rentals/er-1/return').set('x-test-wallet', 'glister')
+        .send({ confirmCondition: false });
+      expect(res.status).toBe(200);
+      expect(vi.mocked(prisma.equipmentRental.update).mock.calls[0][0].data.depositRefunded).toBe(false);
+    });
   });
 });
