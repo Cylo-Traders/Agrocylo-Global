@@ -53,27 +53,36 @@ export function extrapolateForecast(prices: number[], horizon = 3): number[] {
   });
 }
 
+export interface ObservedPricePoint {
+  period: string;
+  price: number;
+  observedAt?: string;
+  source?: string;
+}
+
+export interface ObservedYieldPoint {
+  season: string;
+  estimated: number;
+  actual?: number | null;
+  observedAt?: string;
+  source?: string;
+}
+
 /**
- * Build a regional price-index series from known prices (or synthetic seasonal baseline).
- * Graceful empty when no data is available for the region.
+ * Build a regional price-index series from timestamped observed prices only.
  */
 export function buildPriceIndexSeries(
-  historicalPrices: number[],
-  labels?: string[],
+  observations: ObservedPricePoint[],
 ): PriceIndexPoint[] {
-  if (!historicalPrices.length) return [];
+  if (!observations.length) return [];
+  const prices = observations.map((o) => o.price).filter((n) => Number.isFinite(n) && n > 0);
+  if (prices.length !== observations.length || prices.length < 2) return [];
 
-  const periods =
-    labels && labels.length === historicalPrices.length
-      ? labels
-      : historicalPrices.map((_, i) => MONTHS[i % 12] ?? `P${i + 1}`);
-
-  const ma = calculateMovingAverage(historicalPrices, 3);
-  const forecastVals = extrapolateForecast(historicalPrices, 3);
-
-  const series: PriceIndexPoint[] = historicalPrices.map((price, i) => ({
-    period: periods[i]!,
-    price,
+  const ma = calculateMovingAverage(prices, 3);
+  const forecastVals = extrapolateForecast(prices, 3);
+  const series: PriceIndexPoint[] = observations.map((o, i) => ({
+    period: o.period,
+    price: o.price,
     movingAvg: Number.isFinite(ma[i]!) ? ma[i]! : null,
     forecast: null,
   }));
@@ -81,71 +90,50 @@ export function buildPriceIndexSeries(
   for (let i = 0; i < forecastVals.length; i++) {
     const last = series[series.length - 1];
     series.push({
-      period: `F${i + 1}`,
+      period: `Forecast ${i + 1}`,
       price: null as unknown as number,
       movingAvg: null,
       forecast: i === 0 ? (last?.price ?? forecastVals[i]!) : forecastVals[i]!,
     });
-    // Bridge forecast from last known price
-    if (i === 0 && last) {
-      last.forecast = last.price;
-    }
+    if (i === 0 && last) last.forecast = last.price;
   }
-
-  // Fix typed null price on forecast-only rows for recharts
   return series.map((p) => ({
     ...p,
-    price: typeof p.price === "number" && !Number.isNaN(p.price) ? p.price : (null as unknown as number),
+    price: typeof p.price === 'number' && !Number.isNaN(p.price) ? p.price : (null as unknown as number),
   }));
 }
 
-/** Seasonal yield estimates by crop/region — uses stock/history when available. */
+/** Yield estimates from observed records only. No fabricated actuals. */
 export function buildYieldEstimates(
   crop: string,
-  baseYield?: number | null,
+  observations: ObservedYieldPoint[],
 ): YieldEstimatePoint[] {
-  if (baseYield == null || baseYield <= 0) {
-    return [];
-  }
-
-  const seasonalFactors = [0.85, 1.1, 1.25, 0.95];
-  const seasons = ["Q1", "Q2", "Q3", "Q4"];
-
-  return seasons.map((season, i) => {
-    const estimated = Math.round(baseYield * seasonalFactors[i]! * 100) / 100;
-    // Deterministic "actual" for past seasons (slightly under estimate)
-    const actualFactor = [0.94, 1.02] as const;
-    return {
-      season: `${crop} ${season}`,
-      estimated,
-      actual:
-        i < actualFactor.length
-          ? Math.round(estimated * actualFactor[i]! * 100) / 100
-          : null,
-    };
-  });
+  if (!observations.length) return [];
+  return observations
+    .filter((o) => Number.isFinite(o.estimated) && o.estimated > 0)
+    .map((o) => ({
+      season: o.season.includes(crop) ? o.season : `${crop} ${o.season}`,
+      estimated: o.estimated,
+      actual: typeof o.actual === 'number' && Number.isFinite(o.actual) ? o.actual : null,
+    }));
 }
 
 /**
- * Compose dashboard payload. When region data is sparse, charts receive empty arrays
- * and the UI shows graceful empty states.
+ * Compose dashboard payload. Only observed, dated/provenanced inputs produce charts.
  */
 export function buildForecastDashboard(input: {
   region?: string | null;
   crop?: string | null;
-  historicalPrices?: number[];
-  baseYield?: number | null;
+  priceObservations?: ObservedPricePoint[];
+  yieldObservations?: ObservedYieldPoint[];
 }): ForecastDashboardData {
   const region = input.region?.trim() || "Unknown region";
   const crop = input.crop?.trim() || "Crop";
-  const prices = input.historicalPrices ?? [];
-  const sparse = prices.length < 3 && (input.baseYield == null || input.baseYield <= 0);
+  const priceObservations = input.priceObservations ?? [];
+  const yieldObservations = input.yieldObservations ?? [];
+  const priceIndex = buildPriceIndexSeries(priceObservations);
+  const yieldEstimates = buildYieldEstimates(crop, yieldObservations);
+  const sparse = priceIndex.length === 0 && yieldEstimates.length === 0;
 
-  return {
-    region,
-    crop,
-    priceIndex: buildPriceIndexSeries(prices),
-    yieldEstimates: buildYieldEstimates(crop, input.baseYield),
-    sparse,
-  };
+  return { region, crop, priceIndex, yieldEstimates, sparse };
 }

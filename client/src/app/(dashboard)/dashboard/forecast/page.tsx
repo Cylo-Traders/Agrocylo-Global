@@ -26,19 +26,6 @@ const YieldEstimateChart = dynamic(
   { ssr: false, loading: () => <Skeleton className="h-56 w-full" /> },
 );
 
-/** Derive a simple seasonal baseline from product stock when real analytics are sparse. */
-function pricesFromProducts(
-  products: { price_per_unit: string; name: string }[],
-): number[] {
-  if (!products.length) return [];
-  const base = products.map((p) => Number(p.price_per_unit) || 0).filter((n) => n > 0);
-  if (!base.length) return [];
-  const avg = base.reduce((a, b) => a + b, 0) / base.length;
-  // Synthetic regional index curve around farmer's listed prices
-  const factors = [0.92, 0.95, 0.98, 1.0, 1.04, 1.08, 1.05, 1.02, 0.99, 0.97, 0.94, 0.93];
-  return factors.map((f) => Math.round(avg * f * 100) / 100);
-}
-
 export default function ForecastDashboardPage() {
   const { data: productsResponse, isLoading } = useMyProducts();
   const list = productsResponse?.items ?? [];
@@ -47,37 +34,32 @@ export default function ForecastDashboardPage() {
     | { name?: string; location?: string; stock_quantity?: string | null; price_per_unit?: string; category?: string | null }
     | undefined;
 
+  const listingEstimate = useMemo(() => {
+    const prices = list.map((p) => Number((p as { price_per_unit?: string }).price_per_unit) || 0).filter((n) => n > 0);
+    if (!prices.length) return null;
+    return Math.round((prices.reduce((a, b) => a + b, 0) / prices.length) * 100) / 100;
+  }, [list]);
+
   const dashboard = useMemo(() => {
     const crop = primary?.category || primary?.name || "Crop";
     const region = primary?.location || undefined;
-    const historicalPrices = pricesFromProducts(
-      list as { price_per_unit: string; name: string }[],
-    );
-    const stock = primary?.stock_quantity != null ? Number(primary.stock_quantity) : null;
+    // No timestamped regional observations are available from the current client APIs.
     return buildForecastDashboard({
       region,
       crop: String(crop),
-      historicalPrices,
-      baseYield: stock && stock > 0 ? stock : historicalPrices.length ? historicalPrices[historicalPrices.length - 1]! * 4 : null,
+      priceObservations: [],
+      yieldObservations: [],
     });
-  }, [list, primary]);
+  }, [primary]);
 
-  const latestPrice =
-    [...dashboard.priceIndex].reverse().find((p) => typeof p.price === "number" && p.price > 0)
-      ?.price ?? 0;
-  const nextForecast =
-    dashboard.priceIndex.find((p) => p.forecast != null && p.price == null)?.forecast ?? null;
-  const avgYield =
-    dashboard.yieldEstimates.length > 0
-      ? dashboard.yieldEstimates.reduce((s, y) => s + y.estimated, 0) /
-        dashboard.yieldEstimates.length
-      : 0;
+  const hasObservedHistory = dashboard.priceIndex.some((p) => typeof p.price === "number" && p.price > 0);
+  const hasObservedYield = dashboard.yieldEstimates.length > 0;
 
   return (
     <div className="space-y-8">
       <PageHeader
         title="Yield & price forecast"
-        description="Regional price-index trends and seasonal yield estimates to plan production."
+        description="Regional price-index trends and seasonal yield estimates from observed data."
       />
 
       {isLoading ? (
@@ -95,52 +77,57 @@ export default function ForecastDashboardPage() {
             change={dashboard.crop}
           />
           <StatCard
-            label="Price index"
+            label="Observed price index"
             value={latestPrice ? latestPrice.toFixed(2) : "—"}
             icon={TrendingUp}
             change={
               nextForecast != null
-                ? `Forecast next: ${Number(nextForecast).toFixed(2)}`
-                : "Insufficient history"
+                ? `Forecast (from observed history): ${Number(nextForecast).toFixed(2)}`
+                : "No observed price history"
             }
           />
           <StatCard
-            label="Avg seasonal yield"
+            label="Avg observed yield"
             value={avgYield ? avgYield.toFixed(1) : "—"}
             icon={Leaf}
-            change="Estimated units / season"
+            change={hasObservedYield ? "From observed records" : "No observed yield records"}
           />
         </div>
       )}
 
-      {dashboard.sparse && !isLoading ? (
+      {!isLoading && !hasObservedHistory ? (
         <div className="bg-card rounded-2xl border p-10 text-center">
           <BarChart3 className="text-muted-foreground mx-auto mb-3 size-8" />
-          <h3 className="text-lg font-semibold">Sparse regional data</h3>
+          <h3 className="text-lg font-semibold">No observed regional price history</h3>
           <p className="text-muted-foreground mt-1 text-sm">
-            Add products with location and pricing, or wait for the regional
-            price-index service to populate this region. Charts will appear
-            automatically once enough history exists.
+            This chart only shows timestamped regional observations. Listing prices are not shown as historical market data.
+          </p>
+          {listingEstimate != null && (
+            <p className="mt-3 text-sm text-amber-800 bg-amber-50 rounded-lg p-3 inline-block">
+              Rough estimate from current listings only (not observed history): {listingEstimate.toFixed(2)} per unit.
+            </p>
+          )}
+        </div>
+      ) : (
+        <div className="bg-card rounded-2xl border p-6">
+          <h2 className="mb-1 font-semibold">Price-index trend</h2>
+          <p className="mb-4 text-xs text-muted-foreground">Observed points only; forecast points are labeled projections.</p>
+          {isLoading ? <Skeleton className="h-56 w-full" /> : <PriceForecastChart data={dashboard.priceIndex} />}
+        </div>
+      )}
+
+      {!isLoading && !hasObservedYield ? (
+        <div className="bg-card rounded-2xl border p-8 text-center">
+          <h3 className="font-semibold">No observed yield records</h3>
+          <p className="text-muted-foreground mt-1 text-sm">
+            Seasonal actuals are shown only when sourced from observed yield records. No synthetic actuals are displayed.
           </p>
         </div>
       ) : (
-        <div className="grid gap-6 lg:grid-cols-2">
-          <div className="bg-card rounded-2xl border p-6">
-            <h2 className="mb-4 font-semibold">Price-index trend</h2>
-            {isLoading ? (
-              <Skeleton className="h-56 w-full" />
-            ) : (
-              <PriceForecastChart data={dashboard.priceIndex} />
-            )}
-          </div>
-          <div className="bg-card rounded-2xl border p-6">
-            <h2 className="mb-4 font-semibold">Seasonal yield estimates</h2>
-            {isLoading ? (
-              <Skeleton className="h-56 w-full" />
-            ) : (
-              <YieldEstimateChart data={dashboard.yieldEstimates} />
-            )}
-          </div>
+        <div className="bg-card rounded-2xl border p-6">
+          <h2 className="mb-1 font-semibold">Seasonal yield estimates</h2>
+          <p className="mb-4 text-xs text-muted-foreground">Actual values shown only where observed.</p>
+          {isLoading ? <Skeleton className="h-56 w-full" /> : <YieldEstimateChart data={dashboard.yieldEstimates} />}
         </div>
       )}
     </div>

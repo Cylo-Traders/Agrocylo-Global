@@ -33,7 +33,9 @@ export default function MessagesPage({ initialConversationId }: MessagesPageProp
     messages,
     currentConversation,
     isLoading,
-    error,
+    isLoadingConversations,
+    conversationsError,
+    messagesError,
     hasMore,
     typingUsers,
     loadMore,
@@ -43,6 +45,8 @@ export default function MessagesPage({ initialConversationId }: MessagesPageProp
     addReaction,
     sendTyping,
     searchMessages,
+    refreshConversations,
+    retryMessages,
   } = useMessaging(activeConversationId);
 
   const otherUser = currentUserId
@@ -81,6 +85,9 @@ export default function MessagesPage({ initialConversationId }: MessagesPageProp
           conversations={conversations}
           currentUserId={currentUserId}
           activeId={activeConversationId}
+          isLoading={isLoadingConversations}
+          error={conversationsError}
+          onRetry={() => { void refreshConversations(); }}
           onSelect={setActiveConversationId}
           onMute={handleMute}
           onArchive={handleArchive}
@@ -97,6 +104,8 @@ export default function MessagesPage({ initialConversationId }: MessagesPageProp
             isLoading={isLoading}
             hasMore={hasMore}
             typingUsers={typingUsers}
+            error={messagesError}
+            onRetry={retryMessages}
             onLoadMore={loadMore}
             onSend={sendMessage}
             onEdit={editMessage}
@@ -114,14 +123,9 @@ export default function MessagesPage({ initialConversationId }: MessagesPageProp
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
               </svg>
               <p className="text-lg font-medium">Select a conversation</p>
-              <p className="text-sm mt-1">Choose a campaign conversation to continue</p>
+              <p className="text-sm mt-1">Open a campaign conversation from an active campaign/order. Direct new threads are not available here yet.</p>
             </div>
           </div>
-        )}
-        {error && (
-          <p role="alert" className="absolute bottom-4 right-4 rounded bg-red-100 px-3 py-2 text-sm text-red-800">
-            {error}
-          </p>
         )}
       </div>
 

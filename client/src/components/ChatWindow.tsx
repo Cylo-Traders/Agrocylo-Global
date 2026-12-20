@@ -10,6 +10,8 @@ interface ChatWindowProps {
   isLoading: boolean;
   hasMore: boolean;
   typingUsers: Set<string>;
+  error?: string | null;
+  onRetry?: () => void;
   onLoadMore: () => void;
   onSend: (content: string, file?: File) => Promise<Message | undefined>;
   onEdit: (messageId: string, content: string) => Promise<Message | undefined>;
@@ -31,6 +33,8 @@ export default function ChatWindow({
   isLoading,
   hasMore,
   typingUsers,
+  error = null,
+  onRetry,
   onLoadMore,
   onSend,
   onEdit,
@@ -54,6 +58,7 @@ export default function ChatWindow({
   const [selectedSearchMessage, setSelectedSearchMessage] = useState<Message | null>(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [sendError, setSendError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -91,14 +96,14 @@ export default function ChatWindow({
   }, [isLoading, hasMore, onLoadMore]);
 
   const handleSend = async () => {
-    if (!input.trim() && !selectedFile) return;
-    
+    if (!input.trim()) return;
     try {
-      await onSend(input.trim(), selectedFile || undefined);
+      await onSend(input.trim());
       setInput('');
       setSelectedFile(null);
+      setSendError(null);
     } catch (err) {
-      console.error('Failed to send:', err);
+      setSendError(err instanceof Error ? err.message : 'Failed to send message');
     }
   };
 
@@ -287,6 +292,22 @@ export default function ChatWindow({
         onScroll={handleScroll}
         className="flex-1 overflow-y-auto px-6 py-4 space-y-4"
       >
+        {error ? (
+          <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-center">
+            <p className="text-sm text-red-800" role="alert">{error}</p>
+            {onRetry && (
+              <button onClick={onRetry} className="mt-3 rounded bg-red-600 px-3 py-1.5 text-sm text-white hover:bg-red-700">
+                Retry
+              </button>
+            )}
+          </div>
+        ) : null}
+        {isLoading && messages.length === 0 && (
+          <div className="py-8 text-center text-sm text-gray-500">Loading messages...</div>
+        )}
+        {!isLoading && !error && messages.length === 0 && (
+          <div className="py-8 text-center text-sm text-gray-500">No messages yet. Send the first message.</div>
+        )}
         {isLoading && hasMore && (
           <div className="text-center py-2">
             <div className="inline-block w-6 h-6 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" />
@@ -440,34 +461,12 @@ export default function ChatWindow({
 
       {/* Input Area  */}
       <div className="px-6 py-4 bg-white border-t border-gray-200">
-        {selectedFile && (
-          <div className="flex items-center gap-2 mb-2 px-3 py-2 bg-gray-100 rounded-lg">
-            <span className="text-sm text-gray-600">📎 {selectedFile.name}</span>
-            <button onClick={() => setSelectedFile(null)} className="text-red-500 text-sm">✕</button>
-          </div>
-        )}
-
+        {sendError && <p className="mb-2 text-sm text-red-700" role="alert">{sendError}</p>}
         <div className="flex items-end gap-2">
-          <input
-            type="file"
-            ref={fileInputRef}
-            onChange={(e) => e.target.files?.[0] && setSelectedFile(e.target.files[0])}
-            className="hidden"
-          />
-          
-          <button
-            onClick={() => fileInputRef.current?.click()}
-            className="p-2 text-gray-500 hover:bg-gray-100 rounded-lg transition-colors"
-          >
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13" />
-            </svg>
-          </button>
-
           <div className="flex-1 relative">
             <textarea
               value={input}
-              onChange={(e) => setInput(e.target.value)}
+              onChange={(e) => { setInput(e.target.value); onTyping(); }}
               onKeyDown={handleKeyDown}
               placeholder="Type a message..."
               rows={1}
@@ -478,7 +477,7 @@ export default function ChatWindow({
 
           <button
             onClick={handleSend}
-            disabled={!input.trim() && !selectedFile}
+            disabled={!input.trim()}
             className="p-2.5 bg-blue-500 text-white rounded-full hover:bg-blue-600 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
           >
             <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -486,6 +485,7 @@ export default function ChatWindow({
             </svg>
           </button>
         </div>
+        <p className="mt-2 text-xs text-gray-500">Attachments are not available yet.</p>
       </div>
     </div>
   );

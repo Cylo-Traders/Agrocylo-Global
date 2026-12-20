@@ -20,50 +20,65 @@ describe("forecastService", () => {
   });
 
   describe("buildPriceIndexSeries", () => {
-    it("returns empty for no prices", () => {
+    it("returns empty for no observed prices", () => {
       expect(buildPriceIndexSeries([])).toEqual([]);
     });
 
-    it("includes historical points and forecast horizon", () => {
-      const series = buildPriceIndexSeries([10, 12, 11, 13]);
-      expect(series.length).toBeGreaterThan(4);
-      expect(series[0]?.price).toBe(10);
-      expect(series.some((p) => p.forecast != null)).toBe(true);
+    it("uses only observed dated points and appends labeled forecast", () => {
+      const series = buildPriceIndexSeries([
+        { period: "2026-01", price: 10, observedAt: "2026-01-01", source: "regional-index" },
+        { period: "2026-02", price: 12, observedAt: "2026-02-01", source: "regional-index" },
+        { period: "2026-03", price: 11, observedAt: "2026-03-01", source: "regional-index" },
+      ]);
+      expect(series.slice(0, 3).every((p) => typeof p.price === "number")).toBe(true);
+      expect(series.slice(0, 3).map((p) => p.period)).toEqual(["2026-01", "2026-02", "2026-03"]);
+      expect(series.slice(3).every((p) => p.period.startsWith("Forecast"))).toBe(true);
+      expect(series.slice(3).every((p) => p.price == null)).toBe(true);
+    });
+
+    it("does not fabricate history from sparse observations", () => {
+      expect(buildPriceIndexSeries([{ period: "2026-01", price: 10, observedAt: "2026-01-01" }])).toEqual([]);
     });
   });
 
   describe("buildYieldEstimates", () => {
-    it("returns empty without base yield", () => {
-      expect(buildYieldEstimates("Maize", null)).toEqual([]);
-      expect(buildYieldEstimates("Maize", 0)).toEqual([]);
+    it("returns empty when no observed yield records exist", () => {
+      expect(buildYieldEstimates("Maize", [])).toEqual([]);
     });
 
-    it("returns four seasonal estimates", () => {
-      const rows = buildYieldEstimates("Maize", 100);
-      expect(rows).toHaveLength(4);
-      expect(rows[0]?.season).toContain("Maize");
-      expect(rows[0]?.estimated).toBeGreaterThan(0);
+    it("keeps actuals null when not observed", () => {
+      const rows = buildYieldEstimates("Maize", [
+        { season: "Q1", estimated: 100, observedAt: "2026-03-31", source: "survey" },
+        { season: "Q2", estimated: 120 },
+      ]);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]?.actual).toBeNull();
+      expect(rows[1]?.actual).toBeNull();
     });
   });
 
   describe("buildForecastDashboard", () => {
-    it("marks sparse regions with empty charts", () => {
+    it("marks missing observations as sparse with empty charts", () => {
       const data = buildForecastDashboard({ region: "Remote", crop: "Tea" });
       expect(data.sparse).toBe(true);
       expect(data.priceIndex).toEqual([]);
       expect(data.yieldEstimates).toEqual([]);
     });
 
-    it("builds full payload when data exists", () => {
+    it("builds payload only from observed inputs", () => {
       const data = buildForecastDashboard({
         region: "Rift Valley",
         crop: "Maize",
-        historicalPrices: [8, 9, 10, 11],
-        baseYield: 50,
+        priceObservations: [
+          { period: "2026-01", price: 8, observedAt: "2026-01-01" },
+          { period: "2026-02", price: 9, observedAt: "2026-02-01" },
+          { period: "2026-03", price: 10, observedAt: "2026-03-01" },
+        ],
+        yieldObservations: [{ season: "Q1", estimated: 50, actual: 48, observedAt: "2026-03-31" }],
       });
       expect(data.sparse).toBe(false);
       expect(data.priceIndex.length).toBeGreaterThan(0);
-      expect(data.yieldEstimates.length).toBe(4);
+      expect(data.yieldEstimates).toEqual([{ season: "Maize Q1", estimated: 50, actual: 48 }]);
     });
   });
 });
