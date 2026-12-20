@@ -23,9 +23,11 @@ export function useMessaging(conversationId?: string) {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [isLoadingConversations, setIsLoadingConversations] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [typingUsers, setTypingUsers] = useState<Set<string>>(new Set());
-  const [error, setError] = useState<string | null>(null);
+  const [conversationsError, setConversationsError] = useState<string | null>(null);
+  const [messagesError, setMessagesError] = useState<string | null>(null);
   const cursorRef = useRef<string | undefined>(undefined);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const isLoadingRef = useRef(false);
@@ -45,14 +47,19 @@ export function useMessaging(conversationId?: string) {
   const loadConversations = useCallback(async () => {
     if (!authenticated || !address) {
       setConversations([]);
+      setConversationsError(null);
+      setIsLoadingConversations(false);
       return;
     }
+    setIsLoadingConversations(true);
+    setConversationsError(null);
     try {
       const data = await fetchConversations();
       setConversations(data);
-      setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load conversations');
+      setConversationsError(err instanceof Error ? err.message : 'Failed to load conversations');
+    } finally {
+      setIsLoadingConversations(false);
     }
   }, [address, authenticated]);
 
@@ -75,6 +82,44 @@ export function useMessaging(conversationId?: string) {
     void loadConversations();
   }, [loadConversations]);
 
+  const loadMessages = useCallback(async (targetConversationId: string, cursor?: string) => {
+    const requestedConversationId = targetConversationId;
+    const requestId = ++requestIdRef.current;
+    isLoadingRef.current = true;
+    setIsLoading(true);
+    setMessagesError(null);
+    try {
+      const { messages: newMessages, nextCursor } = await fetchMessages(
+        requestedConversationId,
+        cursor,
+      );
+      if (activeConversationIdRef.current !== requestedConversationId) return;
+      if (requestId !== requestIdRef.current) return;
+
+      setMessages(prev => {
+        const existingIds = new Set(prev.map(m => m.id));
+        const unique = newMessages.filter(m => !existingIds.has(m.id));
+        if (!cursor || prev.length === 0) {
+          if (prev.length === 0) return unique;
+          const fetchedIds = new Set(newMessages.map(m => m.id));
+          return [...unique, ...prev.filter(m => !fetchedIds.has(m.id))];
+        }
+        return [...unique, ...prev];
+      });
+      cursorRef.current = nextCursor;
+      setHasMore(!!nextCursor);
+    } catch (err) {
+      if (activeConversationIdRef.current === requestedConversationId && requestId === requestIdRef.current) {
+        setMessagesError(err instanceof Error ? err.message : 'Failed to load messages');
+      }
+    } finally {
+      if (requestId === requestIdRef.current && activeConversationIdRef.current === requestedConversationId) {
+        isLoadingRef.current = false;
+        setIsLoading(false);
+      }
+    }
+  }, []);
+
   // Conversation-scoped history + subscriptions
   // Resets only when conversation identity changes; stable while loading toggles
   useEffect(() => {
@@ -83,6 +128,7 @@ export function useMessaging(conversationId?: string) {
       cursorRef.current = undefined;
       setHasMore(false);
       setTypingUsers(new Set());
+      setMessagesError(null);
       if (typingTimerRef.current) {
         clearTimeout(typingTimerRef.current);
         typingTimerRef.current = undefined;
@@ -95,52 +141,14 @@ export function useMessaging(conversationId?: string) {
     setMessages([]);
     setHasMore(false);
     setTypingUsers(new Set());
-    setError(null);
+    setMessagesError(null);
     if (typingTimerRef.current) {
       clearTimeout(typingTimerRef.current);
       typingTimerRef.current = undefined;
     }
 
     const requestedConversationId = conversationId;
-    const requestedCursor = undefined;
-    const requestId = ++requestIdRef.current;
-    isLoadingRef.current = true;
-    setIsLoading(true);
-    let cancelled = false;
-
-    void (async () => {
-      try {
-        const { messages: newMessages, nextCursor } = await fetchMessages(
-          requestedConversationId,
-          requestedCursor,
-        );
-        if (cancelled) return;
-        // Discard responses from superseded conversations
-        if (activeConversationIdRef.current !== requestedConversationId) return;
-        if (requestId !== requestIdRef.current) return;
-
-        setMessages(prev => {
-          // Merge by ID so HTTP and real-time delivery cannot create duplicates
-          // For initial load prev is [] after reset; handle socket race by deduping
-          const existingIds = new Set(prev.map(m => m.id));
-          const unique = newMessages.filter(m => !existingIds.has(m.id));
-          if (prev.length === 0) return unique;
-          const fetchedIds = new Set(newMessages.map(m => m.id));
-          return [...unique, ...prev.filter(m => !fetchedIds.has(m.id))];
-        });
-        cursorRef.current = nextCursor;
-        setHasMore(!!nextCursor);
-      } catch (err) {
-        if (!cancelled && activeConversationIdRef.current === requestedConversationId && requestId === requestIdRef.current) {
-          setError(err instanceof Error ? err.message : 'Failed to load messages');
-        }
-      } finally {
-        if (!cancelled && requestId === requestIdRef.current && activeConversationIdRef.current === requestedConversationId) {
-          isLoadingRef.current = false;
-          setIsLoading(false);
-        }
-      }
-    })();
+    void loadMessages(requestedConversationId);
 
     // Handle mark-as-read failures without unhandled promises
     void markAsRead(requestedConversationId).catch(() => {});
@@ -182,12 +190,6 @@ export function useMessaging(conversationId?: string) {
     });
 
     return () => {
-      cancelled = true;
-      // If this effect's request is still the latest, clear loading
-      if (requestId === requestIdRef.current) {
-        isLoadingRef.current = false;
-        setIsLoading(false);
-      }
       unsubMessage();
       unsubEdit();
       unsubDelete();
@@ -197,132 +199,68 @@ export function useMessaging(conversationId?: string) {
         typingTimerRef.current = undefined;
       }
     };
-  }, [address, authenticated, conversationId, currentUserId]);
+  }, [address, authenticated, conversationId, currentUserId, loadMessages]);
 
   const loadMore = useCallback(() => {
     const cid = activeConversationIdRef.current;
-    if (!cid) return;
-    if (!hasMore) return;
-    if (isLoadingRef.current) return;
+    if (!cid || !hasMore || isLoadingRef.current) return;
     const requestedCursor = cursorRef.current;
     if (!requestedCursor) return;
-    const requestedConversationId = cid;
-    const requestId = ++requestIdRef.current;
-    // Capture cursor before awaiting
-    const capturedCursor = requestedCursor;
-    isLoadingRef.current = true;
-    setIsLoading(true);
-    void (async () => {
-      try {
-        const { messages: newMessages, nextCursor } = await fetchMessages(
-          requestedConversationId,
-          capturedCursor,
-        );
-        if (activeConversationIdRef.current !== requestedConversationId) return;
-        if (requestId !== requestIdRef.current) return;
-        setMessages(prev => {
-          const existingIds = new Set(prev.map(m => m.id));
-          const unique = newMessages.filter(m => !existingIds.has(m.id));
-          // Prepend older page before existing
-          return [...unique, ...prev];
-        });
-        cursorRef.current = nextCursor;
-        setHasMore(!!nextCursor);
-      } catch (err) {
-        if (activeConversationIdRef.current === requestedConversationId && requestId === requestIdRef.current) {
-          setError(err instanceof Error ? err.message : 'Failed to load messages');
-        }
-      } finally {
-        if (activeConversationIdRef.current === requestedConversationId && requestId === requestIdRef.current) {
-          isLoadingRef.current = false;
-          setIsLoading(false);
-        }
-      }
-    })();
-  }, [hasMore]);
+    void loadMessages(cid, requestedCursor);
+  }, [hasMore, loadMessages]);
 
   //  Send Message 
 
   const handleSend = useCallback(async (content: string, file?: File) => {
     if (!conversationId) return;
-    
-    try {
-      if (file) throw new Error('File attachments are not supported by the messaging API.');
-      const msg = await sendMessage(conversationId, content);
-      setMessages(prev => {
-        if (prev.some(m => m.id === msg.id)) return prev;
-        return [...prev, msg];
-      });
-      return msg;
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to send');
-      throw err;
-    }
+    if (file) throw new Error('File attachments are not supported by the messaging API.');
+    const msg = await sendMessage(conversationId, content);
+    setMessages(prev => {
+      if (prev.some(m => m.id === msg.id)) return prev;
+      return [...prev, msg];
+    });
+    return msg;
   }, [conversationId]);
 
   // Edit Message 
 
   const handleEdit = useCallback(async (messageId: string, newContent: string) => {
     if (!conversationId) return;
-    
-    try {
-      const msg = await editMessage(conversationId, messageId, newContent);
-      setMessages(prev => prev.map(m => m.id === msg.id ? msg : m));
-      return msg;
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to edit');
-      throw err;
-    }
+    const msg = await editMessage(conversationId, messageId, newContent);
+    setMessages(prev => prev.map(m => m.id === msg.id ? msg : m));
+    return msg;
   }, [conversationId]);
 
   // Delete Message 
 
   const handleDelete = useCallback(async (messageId: string) => {
     if (!conversationId) return;
-    
-    try {
-      await deleteMessage(conversationId, messageId);
-      setMessages(prev => prev.filter(m => m.id !== messageId));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete');
-      throw err;
-    }
+    await deleteMessage(conversationId, messageId);
+    setMessages(prev => prev.filter(m => m.id !== messageId));
   }, [conversationId]);
 
   //  React 
 
   const handleReact = useCallback(async (messageId: string, emoji: string) => {
     if (!conversationId) return;
-    
-    try {
-      await addReaction(conversationId, messageId, emoji);
-      // Optimistic update
-      setMessages(prev => prev.map(m => {
-        if (m.id !== messageId) return m;
-        const hasReaction = m.reactions.some(r => normalizeParticipantId(r.userId) === currentUserId && r.emoji === emoji);
-        return {
-          ...m,
-          reactions: hasReaction
-            ? m.reactions.filter(r => !(normalizeParticipantId(r.userId) === currentUserId && r.emoji === emoji))
-            : [...m.reactions, { userId: address ?? '', emoji }],
-        };
-      }));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to react');
-    }
+    await addReaction(conversationId, messageId, emoji);
+    setMessages(prev => prev.map(m => {
+      if (m.id !== messageId) return m;
+      const hasReaction = m.reactions.some(r => normalizeParticipantId(r.userId) === currentUserId && r.emoji === emoji);
+      return {
+        ...m,
+        reactions: hasReaction
+          ? m.reactions.filter(r => !(normalizeParticipantId(r.userId) === currentUserId && r.emoji === emoji))
+          : [...m.reactions, { userId: address ?? '', emoji }],
+      };
+    }));
   }, [address, conversationId, currentUserId]);
 
   // Search 
 
   const handleSearch = useCallback(async (query: string) => {
     if (!conversationId || !query.trim()) return [];
-    
-    try {
-      return await searchMessages(conversationId, query);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Search failed');
-      throw err;
-    }
+    return await searchMessages(conversationId, query);
   }, [conversationId]);
 
   // Typing Indicator 
@@ -357,9 +295,12 @@ export function useMessaging(conversationId?: string) {
     messages,
     currentConversation,
     isLoading,
+    isLoadingConversations,
     hasMore,
     typingUsers,
-    error,
+    error: messagesError ?? conversationsError,
+    conversationsError,
+    messagesError,
     loadMore,
     sendMessage: handleSend,
     editMessage: handleEdit,
@@ -368,5 +309,9 @@ export function useMessaging(conversationId?: string) {
     searchMessages: handleSearch,
     sendTyping: handleTyping,
     refreshConversations: loadConversations,
+    retryMessages: () => {
+      const cid = activeConversationIdRef.current;
+      if (cid) void loadMessages(cid);
+    },
   };
 }

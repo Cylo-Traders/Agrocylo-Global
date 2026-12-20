@@ -5,6 +5,9 @@ interface ConversationListProps {
   conversations: Conversation[];
   currentUserId: string;
   activeId?: string;
+  isLoading?: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   onSelect: (id: string) => void;
   onArchive?: (id: string) => void;
   onMute?: (id: string) => void;
@@ -14,6 +17,9 @@ export default function ConversationList({
   conversations,
   currentUserId,
   activeId,
+  isLoading = false,
+  error = null,
+  onRetry,
   onSelect,
   onArchive,
   onMute,
@@ -40,10 +46,23 @@ export default function ConversationList({
       </div>
 
       <div className="flex-1 overflow-y-auto">
-        {conversations.length === 0 ? (
+        {error ? (
+          <div className="p-8 text-center">
+            <p className="text-sm text-red-700" role="alert">{error}</p>
+            {onRetry && (
+              <button onClick={onRetry} className="mt-3 rounded bg-blue-600 px-3 py-1.5 text-sm text-white hover:bg-blue-700">
+                Retry
+              </button>
+            )}
+          </div>
+        ) : isLoading && conversations.length === 0 ? (
+          <div className="p-8 text-center text-gray-400">
+            <p>Loading conversations...</p>
+          </div>
+        ) : conversations.length === 0 ? (
           <div className="p-8 text-center text-gray-400">
             <p>No conversations yet</p>
-            <p className="text-sm mt-1">Start trading to chat with buyers/sellers</p>
+            <p className="text-sm mt-1">Open an active campaign/order to start a supported conversation.</p>
           </div>
         ) : (
           conversations.map((conv) => {
