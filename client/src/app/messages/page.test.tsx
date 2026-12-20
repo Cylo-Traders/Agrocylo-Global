@@ -2,12 +2,26 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+const { reportMessageMock } = vi.hoisted(() => ({ reportMessageMock: vi.fn() }));
+
 const hookState: any = {};
 vi.mock('../../hooks/useMessaging', () => ({ useMessaging: () => hookState }));
 vi.mock('../../hooks/useWallet', () => ({ useWallet: () => ({ address: 'gme' }) }));
-vi.mock('../../services/messagingService', () => ({ blockUser: vi.fn(), muteConversation: vi.fn(), archiveConversation: vi.fn() }));
+vi.mock('../../services/messagingService', () => ({
+  blockUser: vi.fn(),
+  muteConversation: vi.fn(),
+  archiveConversation: vi.fn(),
+  reportMessage: reportMessageMock,
+}));
 vi.mock('../../components/ConversationList', () => ({ default: (p: any) => createElement('div', { 'data-testid': 'list', 'data-error': p.error ?? '', 'data-loading': String(!!p.isLoading) }, p.error ? createElement('button', { onClick: p.onRetry }, 'retry-list') : 'list') }));
-vi.mock('../../components/ChatWindow', () => ({ default: (p: any) => createElement('div', { 'data-testid': 'chat', 'data-error': p.error ?? '' }, p.error ? createElement('button', { onClick: p.onRetry }, 'retry-thread') : 'chat') }));
+vi.mock('../../components/ChatWindow', () => ({
+  default: (p: any) => createElement(
+    'div',
+    { 'data-testid': 'chat', 'data-error': p.error ?? '' },
+    p.error ? createElement('button', { onClick: p.onRetry }, 'retry-thread') : 'chat',
+    p.onReport ? createElement('button', { onClick: () => { void p.onReport('m1', 'Spam'); } }, 'trigger-report') : null,
+  ),
+}));
 
 import MessagesPage from './page';
 
@@ -49,5 +63,21 @@ describe('MessagesPage errors/retry', () => {
     const btn = Array.from(c.querySelectorAll('button')).find(b => b.textContent === 'retry-thread');
     await act(async () => { btn?.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
     expect(retryMessages).toHaveBeenCalled();
+  });
+
+  it('wires onReport from ChatWindow to reportMessage for the active conversation', async () => {
+    reportMessageMock.mockResolvedValueOnce(undefined);
+    Object.assign(hookState, {
+      conversations: [{ id: 'c1', participants: [{ id: 'gme', name: 'Me' }, { id: 'other', name: 'Other' }], unreadCount: 0, isMuted: false, isArchived: false, createdAt: new Date(), updatedAt: new Date() }],
+      messages: [], currentConversation: { id: 'c1', participants: [{ id: 'gme', name: 'Me' }, { id: 'other', name: 'Other' }], unreadCount: 0, isMuted: false, isArchived: false, createdAt: new Date(), updatedAt: new Date() },
+      isLoading: false, isLoadingConversations: false, conversationsError: null, messagesError: null, hasMore: false, typingUsers: new Set(),
+      loadMore: vi.fn(), sendMessage: vi.fn(), editMessage: vi.fn(), deleteMessage: vi.fn(), addReaction: vi.fn(), sendTyping: vi.fn(),
+      searchMessages: vi.fn(), refreshConversations: vi.fn(), retryMessages: vi.fn(),
+    });
+    const c = render(createElement(MessagesPage, { initialConversationId: 'c1' }));
+    const btn = Array.from(c.querySelectorAll('button')).find(b => b.textContent === 'trigger-report');
+    expect(btn).toBeTruthy();
+    await act(async () => { btn?.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+    expect(reportMessageMock).toHaveBeenCalledWith('c1', 'm1', 'Spam');
   });
 });

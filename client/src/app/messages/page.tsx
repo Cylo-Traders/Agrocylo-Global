@@ -13,7 +13,7 @@ import { Button } from "@/components/ui/button";
 import { useMessaging } from '../../hooks/useMessaging';
 import ConversationList from '../../components/ConversationList';
 import ChatWindow from '../../components/ChatWindow';
-import { blockUser, muteConversation, archiveConversation } from '../../services/messagingService';
+import { blockUser, muteConversation, archiveConversation, reportMessage } from '../../services/messagingService';
 import { useWallet } from '../../hooks/useWallet';
 import { normalizeParticipantId } from '../../types/messaging';
 
@@ -77,6 +77,11 @@ export default function MessagesPage({ initialConversationId }: MessagesPageProp
     setActiveConversationId(undefined);
   };
 
+  const handleReport = async (messageId: string, reason: string) => {
+    if (!currentConversation) return;
+    await reportMessage(currentConversation.id, messageId, reason);
+  };
+
   return (
     <div className="h-screen flex bg-gray-50">
       {/* Sidebar - Conversation List */}
@@ -113,6 +118,7 @@ export default function MessagesPage({ initialConversationId }: MessagesPageProp
             onReact={addReaction}
             onTyping={sendTyping}
             onBlock={handleBlock}
+            onReport={handleReport}
             onMute={handleMute}
             onSearch={searchMessages}
           />
