@@ -33,15 +33,25 @@
  * After a successful join the server emits a versioned
  * `group_order.updated` WebSocket event with the new quantity so the
  * live progress bar on the list page updates without a refetch.
+ *
+ * Issue #1555: `GET /group-orders` capped at `LIST_LIMIT` (100) rows
+ * with no way for a caller to see further open orders once there were
+ * more than that. The endpoint now accepts the same cursor/limit
+ * pagination convention already used by
+ * `GET /conversations/:id/messages` (a row-id cursor combined with a
+ * `createdAt` comparison) and returns `{ orders, nextCursor }` instead
+ * of a bare array, so a caller can keep requesting
+ * `?cursor=<nextCursor>` until `nextCursor` is absent to walk the full
+ * open-orders list.
  */
 
 import { Router, type Response } from 'express';
 import { Prisma } from '@prisma/client';
-import { z } from 'zod';
 import { prisma } from '../db/client.js';
 import {
   jsonValidated,
   validateParams,
+  validateQuery,
   validateResponse,
 } from '../middleware/validate.js';
 import { problemDetail } from '../middleware/errors.js';
@@ -50,26 +60,55 @@ import { requireWallet, type WalletRequest } from '../middleware/walletAuth.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
 import { broadcast } from '../services/wsServer.js';
 import {
-  GroupOrderSchema,
   JoinGroupOrderParamsSchema,
   JoinGroupOrderResponseSchema,
+  ListGroupOrdersQuerySchema,
+  ListGroupOrdersResponseSchema,
 } from '../schemas/groupOrder.js';
 
 const router = Router();
 
-const LIST_LIMIT = 100;
-
-// GET /group-orders — list open group orders
+// GET /group-orders — list open group orders, paginated
 router.get(
   '/group-orders',
-  validateResponse(z.array(GroupOrderSchema)),
-  asyncHandler(async (_req: WalletRequest, res: Response) => {
+  validateQuery(ListGroupOrdersQuerySchema),
+  validateResponse(ListGroupOrdersResponseSchema),
+  asyncHandler(async (req: WalletRequest, res: Response) => {
+    const { cursor, limit } = req.query as unknown as {
+      cursor?: string;
+      limit: number;
+    };
+
+    const where: Prisma.GroupOrderWhereInput = { status: 'OPEN' };
+
+    if (cursor) {
+      const cursorOrder = await prisma.groupOrder.findUnique({
+        where: { id: cursor },
+      });
+      // Only honor the cursor if it still resolves to an order that
+      // would appear in this listing; otherwise fall back to the first
+      // page rather than throwing off the `createdAt` comparison below.
+      if (cursorOrder && cursorOrder.status === 'OPEN') {
+        where.createdAt = { lt: cursorOrder.createdAt };
+      }
+    }
+
     const orders = await prisma.groupOrder.findMany({
-      where: { status: 'OPEN' },
+      where,
       orderBy: { createdAt: 'desc' },
-      take: LIST_LIMIT,
+      take: limit + 1,
     });
-    jsonValidated(res, z.array(GroupOrderSchema), 200, orders);
+
+    let nextCursor: string | undefined;
+    if (orders.length > limit) {
+      nextCursor = orders[limit - 1]?.id;
+      orders.length = limit;
+    }
+
+    jsonValidated(res, ListGroupOrdersResponseSchema, 200, {
+      orders,
+      nextCursor,
+    });
   }),
 );
 

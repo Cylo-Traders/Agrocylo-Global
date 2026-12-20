@@ -35,5 +35,24 @@ export const JoinGroupOrderResponseSchema = GroupOrderSchema.extend({
   joined: z.boolean(),
 });
 
+/**
+ * Issue #1555: `GET /group-orders` previously always returned only the
+ * first `LIST_LIMIT` (100) open orders with no way to see further ones.
+ * This adds cursor-based pagination mirroring the convention already
+ * used by `GET /conversations/:id/messages` (a message/row id cursor
+ * paired with a `createdAt` comparison, plus a `limit`).
+ */
+export const ListGroupOrdersQuerySchema = z.object({
+  cursor: z.string().uuid().optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(100),
+});
+
+export const ListGroupOrdersResponseSchema = z.object({
+  orders: z.array(GroupOrderSchema),
+  nextCursor: z.string().uuid().optional(),
+});
+
 export type GroupOrder = z.infer<typeof GroupOrderSchema>;
 export type JoinGroupOrderResponse = z.infer<typeof JoinGroupOrderResponseSchema>;
+export type ListGroupOrdersQuery = z.infer<typeof ListGroupOrdersQuerySchema>;
+export type ListGroupOrdersResponse = z.infer<typeof ListGroupOrdersResponseSchema>;

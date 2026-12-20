@@ -420,14 +420,36 @@ model Conversation {
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
-  campaign Campaign      @relation(fields: [campaignId], references: [id], onDelete: Cascade)
-  messages Message[]
-  blocks   BlockedUser[]
+  campaign    Campaign              @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  messages    Message[]
+  blocks      BlockedUser[]
+  readStates  ConversationReadState[]
 
   @@unique([campaignId, investorAddress])
   @@index([farmerAddress])
   @@index([investorAddress])
   @@map("conversations")
+}
+
+/// Issue #1557: per-participant read position for a campaign
+/// conversation. `POST /conversations/:id/read` used to only bump the
+/// conversation's own `updatedAt`, which is shared by both participants
+/// and carries no per-wallet position — it could not say *where* a
+/// given participant had read up to, only that the row changed. One row
+/// per (conversationId, participantAddress) persists each side's last
+/// read message independently.
+model ConversationReadState {
+  id                  String   @id @default(uuid())
+  conversationId      String
+  participantAddress  String
+  lastReadMessageId   String?
+  lastReadAt          DateTime @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, participantAddress])
+  @@index([conversationId])
+  @@map("conversation_read_states")
 }
 
 model Message {
