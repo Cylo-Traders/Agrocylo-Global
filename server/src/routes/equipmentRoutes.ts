@@ -3,6 +3,7 @@ import type { Request, Response, NextFunction } from 'express';
 import { prisma } from '../config/database.js';
 import { ApiError } from '../http/errors.js';
 import { requireWallet, requireAnyRole, type WalletRequest } from '../middleware/walletAuth.js';
+import { NEXT_CURSOR_HEADER, parsePageParams } from '../http/pagination.js';
 
 const router = Router();
 
@@ -73,20 +74,44 @@ router.post(
   }
 );
 
-// List equipment/inputs with filtering
+// List equipment/inputs with filtering (cursor-paginated, newest first).
+// Listing pages carry only the active rental windows, not full rental records.
 router.get('/equipment/listings', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { listingType, ownerWallet } = req.query;
+    const { limit, cursor } = parsePageParams(req.query);
 
     const where: Record<string, unknown> = { isAvailable: true };
     if (listingType) where.listingType = String(listingType);
     if (ownerWallet) where.ownerWallet = String(ownerWallet);
 
-    const listings = await prisma.equipmentListing.findMany({
+    if (cursor) {
+      const cursorListing = await prisma.equipmentListing.findFirst({
+        where: { ...where, id: cursor },
+        select: { id: true },
+      });
+      if (!cursorListing) {
+        throw new ApiError(400, 'Invalid Cursor', 'cursor does not match a listing in this result set');
+      }
+    }
+
+    const rows = await prisma.equipmentListing.findMany({
       where,
-      orderBy: { createdAt: 'desc' },
-      include: { rentals: true },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: limit + 1,
+      ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      include: {
+        rentals: {
+          where: { status: 'ACTIVE' },
+          select: { startDate: true, endDate: true },
+        },
+      },
     });
+
+    const listings = rows.slice(0, limit);
+    if (rows.length > limit) {
+      res.setHeader(NEXT_CURSOR_HEADER, listings[listings.length - 1].id);
+    }
 
     res.json(listings);
   } catch (err) {
