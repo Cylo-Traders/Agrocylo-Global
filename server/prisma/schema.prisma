@@ -486,22 +486,57 @@ model EquipmentListing {
 }
 
 model EquipmentRental {
-  id              String    @id @default(uuid())
-  listingId       String    @map("listing_id")
-  renterWallet    String    @map("renter_wallet")
-  startDate       DateTime  @map("start_date")
-  endDate         DateTime  @map("end_date")
-  status          String    @default("ACTIVE")
-  depositAmount   String    @map("deposit_amount")
-  depositRefunded Boolean   @default(false) @map("deposit_refunded")
-  createdAt       DateTime  @default(now()) @map("created_at")
-  updatedAt       DateTime  @updatedAt @map("updated_at")
+  id                    String    @id @default(uuid())
+  listingId             String    @map("listing_id")
+  renterWallet          String    @map("renter_wallet")
+  startDate             DateTime  @map("start_date")
+  endDate               DateTime  @map("end_date")
+  status                String    @default("ACTIVE")
+  depositAmount         String    @map("deposit_amount")
+  depositRefunded       Boolean   @default(false) @map("deposit_refunded")
+  depositStatus         String    @default("HELD") @map("deposit_status")
+  depositEscrowOrderId  String?   @map("deposit_escrow_order_id")
+  depositTxHash         String?   @map("deposit_tx_hash")
+  depositSettledAt      DateTime? @map("deposit_settled_at")
+  depositDecisionBy     String?   @map("deposit_decision_by")
+  depositDecisionReason String?   @map("deposit_decision_reason")
+  depositError          String?   @map("deposit_error")
+  createdAt             DateTime  @default(now()) @map("created_at")
+  updatedAt             DateTime  @updatedAt @map("updated_at")
 
-  listing EquipmentListing @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  listing            EquipmentListing             @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  depositSettlements EquipmentDepositSettlement[]
 
   @@index([listingId])
   @@index([renterWallet])
+  @@index([depositStatus])
   @@map("equipment_rentals")
+}
+
+model EquipmentDepositSettlement {
+  id              String    @id @default(uuid())
+  rentalId        String    @map("rental_id")
+  idempotencyKey  String    @unique @map("idempotency_key")
+  action          String
+  status          String
+  amount          String
+  currency        String
+  recipientWallet String    @map("recipient_wallet")
+  authorizedBy    String    @map("authorized_by")
+  reason          String?
+  escrowOrderId   String?   @map("escrow_order_id")
+  txHash          String?   @map("tx_hash")
+  errorMessage    String?   @map("error_message")
+  settledAt       DateTime? @map("settled_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  rental EquipmentRental @relation(fields: [rentalId], references: [id], onDelete: Cascade)
+
+  @@index([rentalId])
+  @@index([rentalId, status])
+  @@index([txHash])
+  @@map("equipment_deposit_settlements")
 }
 
 model IntegratorApiKey {
