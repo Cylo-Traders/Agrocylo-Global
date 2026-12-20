@@ -17,6 +17,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatTruncatedAddress } from "@/lib/helpers/format-address";
@@ -26,6 +27,10 @@ import type { ProvenanceRecord } from "@/types/provenance";
 export interface ProvenanceViewerProps {
   record?: ProvenanceRecord | null;
   isLoading?: boolean;
+  /** Set when the lookup failed; distinct from a confirmed untracked record. */
+  error?: unknown | null;
+  /** Retry handler shown with the error state. */
+  onRetry?: () => void;
   className?: string;
   title?: string;
 }
@@ -53,6 +58,8 @@ function QrImage({ value, size = 128 }: { value: string; size?: number }) {
 export function ProvenanceViewer({
   record,
   isLoading = false,
+  error = null,
+  onRetry,
   className,
   title = "Supply-chain provenance",
 }: ProvenanceViewerProps) {
@@ -65,6 +72,37 @@ export function ProvenanceViewer({
         <CardContent className="space-y-3">
           <Skeleton className="h-20 w-full" />
           <Skeleton className="h-32 w-full" />
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (error) {
+    return (
+      <Card className={className}>
+        <CardHeader>
+          <CardTitle className="text-base">{title}</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <p
+            role="alert"
+            className="text-muted-foreground text-sm"
+            data-testid="provenance-error"
+          >
+            Provenance could not be loaded. This does not mean the order is
+            untracked; try again in a moment.
+          </p>
+          {onRetry && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={onRetry}
+              data-testid="provenance-retry"
+            >
+              Try again
+            </Button>
+          )}
         </CardContent>
       </Card>
     );
