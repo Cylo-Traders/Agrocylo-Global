@@ -3041,6 +3041,58 @@ fn campaign_available_pool(campaign: &Campaign, total_refunded: i128) -> Result<
     Ok(available)
 }
 
+/// Computes `floor((a * b) / denom)` using exact 256-bit unsigned intermediate
+/// arithmetic so large valid campaign balances cannot overflow `i128` when the
+/// final quotient fits in `i128`.
+fn mul_div_i128(a: i128, b: i128, denom: i128) -> Result<i128, EscrowError> {
+    if a < 0 || b < 0 || denom <= 0 {
+        return Err(EscrowError::InvalidAmount);
+    }
+    if a == 0 || b == 0 {
+        return Ok(0);
+    }
+    let ua = a as u128;
+    let ub = b as u128;
+    let ud = denom as u128;
+
+    // 128x128 -> 256-bit product (hi, lo) via 64-bit limbs.
+    let a_lo = ua & 0xffff_ffff_ffff_ffff;
+    let a_hi = ua >> 64;
+    let b_lo = ub & 0xffff_ffff_ffff_ffff;
+    let b_hi = ub >> 64;
+
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+
+    let mid = (p0 >> 64) + (p1 & 0xffff_ffff_ffff_ffff) + (p2 & 0xffff_ffff_ffff_ffff);
+    let lo = (p0 & 0xffff_ffff_ffff_ffff) | (mid << 64);
+    let hi = p3 + (p1 >> 64) + (p2 >> 64) + (mid >> 64);
+
+    if hi >= ud {
+        return Err(EscrowError::InvalidAmount);
+    }
+    if hi == 0 {
+        return i128::try_from(lo / ud).map_err(|_| EscrowError::InvalidAmount);
+    }
+
+    // Exact 256-by-128 bit restoring division.
+    let mut q: u128 = 0;
+    let mut r: u128 = hi;
+    for i in (0..128).rev() {
+        let bit = (lo >> i) & 1;
+        let carry = r >> 127;
+        r = (r << 1) | bit;
+        if carry != 0 || r >= ud {
+            r = r.wrapping_sub(ud);
+            q |= 1u128 << i;
+        }
+    }
+
+    i128::try_from(q).map_err(|_| EscrowError::InvalidAmount)
+}
+
 fn compute_campaign_refund_payout(
     campaign: &Campaign,
     contribution: i128,
@@ -3054,7 +3106,7 @@ fn compute_campaign_refund_payout(
         return Ok(contribution.min(available));
     }
     let base_pool = campaign_available_pool(campaign, 0)?;
-    let share = checked_mul(base_pool, contribution)? / campaign.total_raised;
+    let share = mul_div_i128(base_pool, contribution, campaign.total_raised)?;
     Ok(share.min(available))
 }
 
