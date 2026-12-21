@@ -135,13 +135,21 @@ export async function getFarmerLocations(query: unknown) {
   };
   const deterministicOrder = { walletAddress: 'asc' as const };
 
+  // Defensive enforcement for private rows or non-farmer roles returned by mocks/unindexed sources.
+  const isListable = (row: { is_public?: boolean; profile?: { role?: string | null } | null }) => {
+    if (row.is_public === false) return false;
+    const profileRole = row.profile?.role?.trim().toUpperCase();
+    return Boolean(profileRole && allowedRoles.includes(profileRole));
+  };
+
   let total = 0;
   let pagedRows: Array<{
     row: any;
     distance_km: number | null;
   }> = [];
 
-  if (!hasRadius) {
+  // The schema only accepts lat, lng and radius together.
+  if (lat === undefined || lng === undefined || radius === undefined) {
     // Ordinary directory requests paginate in the database rather than loading all rows.
     const countPromise =
       typeof prisma.location?.count === 'function'
@@ -158,7 +166,7 @@ export async function getFarmerLocations(query: unknown) {
       }),
     ]);
     total = countedTotal ?? dbLocations.length;
-    pagedRows = dbLocations.map((row) => ({ row, distance_km: null }));
+    pagedRows = dbLocations.filter(isListable).map((row) => ({ row, distance_km: null }));
   } else {
     // Pre-filter with bounding box on indexed (lat, lng, is_public), then apply exact haversine
     // and deterministic (distance, walletAddress) ordering before slicing the requested page.
@@ -175,17 +183,14 @@ export async function getFarmerLocations(query: unknown) {
       orderBy: deterministicOrder,
     });
 
-  // Defensive enforcement for private rows or non-farmer roles returned by mocks/unindexed sources.
-  locations = locations.filter((l) => {
-    if (l.is_public === false) return false;
-    const profileRole = l.profile?.role?.trim().toUpperCase();
-    return Boolean(profileRole && allowedRoles.includes(profileRole));
-  });
-
-  // Apply precise haversine filtering for locations within bounding box
-  if (lat !== undefined && lng !== undefined && radius !== undefined) {
-    locations = locations.filter((l) => haversine(lat, lng, l.lat, l.lng) <= radius);
-  }
+    const withinRadius = candidates
+      .filter(isListable)
+      .map((row) => ({ row, distance: haversine(lat, lng, row.lat, row.lng) }))
+      .filter(({ distance }) => distance <= radius)
+      .sort(
+        (a, b) =>
+          a.distance - b.distance || a.row.walletAddress.localeCompare(b.row.walletAddress)
+      );
 
     total = withinRadius.length;
     pagedRows = withinRadius.slice(skip, skip + limit).map(({ row, distance }) => ({

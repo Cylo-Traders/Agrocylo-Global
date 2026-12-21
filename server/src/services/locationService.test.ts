@@ -143,10 +143,14 @@ describe('location pagination (#1518)', () => {
 
     const res = await getFarmerLocations({ page: '2', limit: '2' });
 
-    expect(prisma.location.count).toHaveBeenCalledWith({ where: { is_public: true } });
+    const where = {
+      is_public: true,
+      profile: { role: { in: ['FARMER', 'farmer', 'SELLER', 'seller'] } },
+    };
+    expect(prisma.location.count).toHaveBeenCalledWith({ where });
     expect(prisma.location.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { is_public: true },
+        where,
         orderBy: { walletAddress: 'asc' },
         skip: 2,
         take: 2,
@@ -216,5 +220,16 @@ describe('location pagination (#1518)', () => {
     expect(page1.farmers.concat(page2.farmers).map((f) => f.wallet_address)).not.toContain(
       'w_corner'
     );
+  });
+});
+
+describe('radius search with no hits (#1606)', () => {
+  it('returns an empty page when every candidate is outside the radius', async () => {
+    vi.mocked(prisma.location.findMany).mockResolvedValue([
+      { walletAddress: 'far', lat: 6.09, lng: 3.09, profile: { role: 'FARMER' } },
+    ] as never);
+    const res = await getFarmerLocations({ lat: '6', lng: '3', radius: '11' });
+    expect(res.farmers).toEqual([]);
+    expect(res.meta).toEqual({ total: 0, page: 1, limit: 20, pages: 0 });
   });
 });

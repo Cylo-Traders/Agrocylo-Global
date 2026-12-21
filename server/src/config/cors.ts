@@ -1,5 +1,5 @@
 import type { CorsOptions } from 'cors';
-import { config } from './index';
+import { config } from './index.js';
 
 export const ALLOWED_HEADERS = [
   'Content-Type',

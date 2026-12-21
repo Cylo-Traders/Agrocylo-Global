@@ -280,7 +280,19 @@ router.post(
         throw new ApiError(403, 'Forbidden', 'Only the lister can withhold the deposit');
       }
 
-      if (rental.status === 'RETURNED') {
+      // A returned rental whose deposit entered settlement goes on to the service, which
+      // retries pending or failed settlements and rejects ones already settled.
+      const inSettlement = (
+        [
+          DEPOSIT_STATUS.REFUND_PENDING,
+          DEPOSIT_STATUS.REFUND_FAILED,
+          DEPOSIT_STATUS.REFUNDED,
+          DEPOSIT_STATUS.FORFEIT_PENDING,
+          DEPOSIT_STATUS.FORFEIT_FAILED,
+          DEPOSIT_STATUS.FORFEITED,
+        ] as readonly string[]
+      ).includes(rental.depositStatus ?? '');
+      if (rental.status === 'RETURNED' && !inSettlement) {
         throw new ApiError(400, 'Already Returned', 'This rental has already been returned');
       }
 

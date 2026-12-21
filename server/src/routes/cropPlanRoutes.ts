@@ -5,6 +5,10 @@ import { ApiError } from '../http/errors.js';
 import { requireWallet, requireAnyRole, type WalletRequest } from '../middleware/walletAuth.js';
 import { NEXT_CURSOR_HEADER, parsePageParams } from '../http/pagination.js';
 
+// Aggregates are published only for groups with at least this many distinct farmers,
+// so a figure cannot be traced back to one or two of them (#1605).
+const MIN_AGGREGATE_FARMER_COUNT = 3;
+
 const router = Router();
 
 const MAX_REMINDER_DAYS = 365;
@@ -181,7 +185,8 @@ router.get(
 
       const cropPlans = rows.slice(0, limit);
       if (rows.length > limit) {
-        res.setHeader(NEXT_CURSOR_HEADER, cropPlans[cropPlans.length - 1].id);
+        const lastPlan = cropPlans[cropPlans.length - 1];
+        if (lastPlan) res.setHeader(NEXT_CURSOR_HEADER, lastPlan.id);
       }
 
       res.json(cropPlans);
@@ -210,6 +215,7 @@ router.get('/crop-plans/aggregate', async (req: Request, res: Response, next: Ne
     const cropPlans = await prisma.cropPlan.findMany({
       where,
       select: {
+        farmerWallet: true,
         cropName: true,
         expectedVolume: true,
         unit: true,
@@ -230,10 +236,12 @@ router.get('/crop-plans/aggregate', async (req: Request, res: Response, next: Ne
             unit: plan.unit || 'units',
             region: plan.region ?? null,
             planCount: 0,
+            farmers: new Set<string>(),
           };
         }
         acc[key].totalExpectedVolume += plan.expectedVolume || 0;
         acc[key].planCount += 1;
+        acc[key].farmers.add(String(plan.farmerWallet).toLowerCase());
         return acc;
       },
       {} as Record<
@@ -244,15 +252,16 @@ router.get('/crop-plans/aggregate', async (req: Request, res: Response, next: Ne
           unit: string;
           region: string | null;
           planCount: number;
+          farmers: Set<string>;
         }
       >
     );
 
     res.json({
       region: region || 'All Regions',
-      aggregates: Object.values(summary).filter(
-        (group) => group.planCount >= MIN_AGGREGATE_PLAN_COUNT
-      ),
+      aggregates: Object.values(summary)
+        .filter((group) => group.farmers.size >= MIN_AGGREGATE_FARMER_COUNT)
+        .map(({ farmers: _farmers, ...group }) => group),
     });
   } catch (err) {
     next(err);
