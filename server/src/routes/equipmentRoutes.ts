@@ -64,6 +64,22 @@ router.post(
         );
       }
 
+      // Validate depositAmount precision: Soroban stroops support max 7 decimal places
+      if (depositAmount !== undefined && depositAmount !== null && depositAmount !== '') {
+        const depositStr = String(depositAmount);
+        const decimalMatch = depositStr.match(/^\d+(\.\d+)?$/);
+        if (decimalMatch) {
+          const [, , frac = ''] = depositStr.split('.');
+          if (frac.length > 7) {
+            throw new ApiError(
+              400,
+              'Validation Error',
+              `Deposit amount exceeds maximum precision of 7 decimal places. Got ${frac.length} fractional digits.`
+            );
+          }
+        }
+      }
+
       const listing = await prisma.equipmentListing.create({
         data: {
           ownerWallet,

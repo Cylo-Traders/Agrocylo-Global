@@ -226,6 +226,11 @@ export async function addItem(
   const quantity = validateQuantity(payload.quantity);
 
   return prisma.$transaction(async (tx) => {
+    // Acquire row-level lock on the product to prevent concurrent stock oversell
+    // (two simultaneous addItem requests can both read the same stock quantity
+    // and both pass the check before either commits).
+    await tx.$executeRaw`SELECT 1 FROM product WHERE id = ${productId} FOR UPDATE`;
+
     const cartId = await getOrCreateActiveCart(tx, buyerWallet);
     await ensureCartActive(tx, cartId, buyerWallet);
     const product = await tx.product.findUnique({

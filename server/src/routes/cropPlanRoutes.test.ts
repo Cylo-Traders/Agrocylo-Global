@@ -210,6 +210,16 @@ describe('CropPlan routes (Issue #658)', () => {
   });
 });
 
+describe('input validation string fields (#1615)', () => {
+    const base = {
+      farmerWallet: 'G1234567890', cropName: 'Cassava', plantedDate: '2026-01-01',
+      expectedHarvestStart: '2026-06-01', expectedHarvestEnd: '2026-06-30'
+    };
+    const post = (body) =>
+      request(app).post(/crop-plans).set('x-test-wallet', G1234567890).send({ ...base, ...body });
+
+    it(rejects
+
 describe('aggregate privacy threshold (#1605)', () => {
   const plan = (farmerWallet: string) => ({
     farmerWallet, cropName: 'Cassava', expectedVolume: 10, unit: 'kg', region: 'East',
