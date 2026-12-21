@@ -871,6 +871,48 @@ fn test_proportional_refund_multiple_investors() {
 }
 
 #[test]
+fn test_large_campaign_refund_quote_matches_actual_refund_after_tranche_release() {
+    let t = setup();
+    let goal: i128 = 10_000_000_000_000_000_000_000; // 10^22; base_pool * contribution > i128::MAX
+    let c1: i128 = 6_000_000_000_000_000_000_000;
+    let c2: i128 = 4_000_000_000_000_000_000_000;
+    let asset = StellarAssetClient::new(&t.env, &t.token_id);
+    asset.mint(&t.investor1, &c1);
+    asset.mint(&t.investor2, &c2);
+
+    let deadline = future_deadline(&t);
+    let id = t.client.create_campaign(&t.farmer, &t.token_id, &goal, &deadline);
+    t.client.invest(&t.investor1, &id, &c1);
+    t.client.invest(&t.investor2, &id, &c2);
+
+    // Release 30% start tranche so tranche_released > 0 triggers proportional mul/div.
+    t.client.start_production(&t.farmer, &id);
+    t.client.open_dispute(&t.investor1, &id);
+    t.client.resolve_dispute(&t.admin, &id, &DisputeResolution::RefundInvestors);
+
+    // Quote and actual refund must agree for investor1 before any refund.
+    let quote1 = t.client.refundable_amount(&t.investor1, &id);
+    assert_eq!(quote1, 4_200_000_000_000_000_000_000);
+    let actual1 = t.client.refund(&t.investor1, &id);
+    assert_eq!(actual1, quote1);
+
+    // After partial refund (investor1 claimed), investor2's quote and actual refund must still agree.
+    let quote2 = t.client.refundable_amount(&t.investor2, &id);
+    assert_eq!(quote2, 2_800_000_000_000_000_000_000);
+    let actual2 = t.client.refund(&t.investor2, &id);
+    assert_eq!(actual2, quote2);
+}
+
+#[test]
+fn test_mul_div_i128_large_values_no_overflow() {
+    let a: i128 = 7_000_000_000_000_000_000_000;
+    let b: i128 = 6_000_000_000_000_000_000_000;
+    let denom: i128 = 10_000_000_000_000_000_000_000;
+    assert_eq!(crate::mul_div_i128(a, b, denom).unwrap(), 4_200_000_000_000_000_000_000);
+    assert!(crate::mul_div_i128(i128::MAX, 2, 1).is_err());
+}
+
+#[test]
 fn test_double_refund_rejected() {
     let t = setup();
     let deadline = future_deadline(&t);
