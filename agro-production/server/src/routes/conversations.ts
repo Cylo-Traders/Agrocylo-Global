@@ -97,6 +97,11 @@ const ConversationListResponseSchema = z.array(
   ConversationResponseSchema.extend({
     lastMessage: MessageResponseSchema.nullable(),
     isArchived: z.boolean(),
+    // Issue #1594: messages from the other participant that the
+    // *authenticated* participant has not read yet, derived from that
+    // participant's own ConversationReadState (#1557). Each side of a
+    // conversation therefore gets an independent count.
+    unreadCount: z.number().int().nonnegative(),
   }),
 );
 
@@ -168,6 +173,24 @@ async function checkParticipant(
   return null;
 }
 
+// Issue #1594: unread messages for one participant — live messages sent by
+// the other side after this participant's own last read (all of them when
+// the participant has never marked the conversation read).
+async function countUnreadMessages(
+  conversationId: string,
+  walletAddress: string,
+  lastReadAt: Date | undefined,
+): Promise<number> {
+  return prisma.message.count({
+    where: {
+      conversationId,
+      deletedAt: null,
+      NOT: { senderAddress: { equals: walletAddress, mode: 'insensitive' } },
+      ...(lastReadAt ? { createdAt: { gt: lastReadAt } } : {}),
+    },
+  });
+}
+
 // Helper: check if wallet can access (create a conversation for) a campaign
 async function canAccessCampaignConversation(
   campaignId: string,
@@ -213,18 +236,33 @@ router.get(
           orderBy: { createdAt: 'desc' },
           take: 1,
         },
+        readStates: {
+          where: { participantAddress: walletAddress.toLowerCase() },
+          take: 1,
+        },
       },
       orderBy: { updatedAt: 'desc' },
     });
+
+    const unreadCounts = await Promise.all(
+      conversations.map(({ id, readStates }) =>
+        countUnreadMessages(id, walletAddress, readStates[0]?.lastReadAt),
+      ),
+    );
 
     jsonValidated(
       res,
       ConversationListResponseSchema,
       200,
-      conversations.map(({ messages, ...conversation }) => ({
-        ...conversation,
-        lastMessage: messages[0] ?? null,
-      })),
+      conversations.map((row, index) => {
+        const { messages, readStates, ...conversation } = row;
+        void readStates;
+        return {
+          ...conversation,
+          lastMessage: messages[0] ?? null,
+          unreadCount: unreadCounts[index] ?? 0,
+        };
+      }),
     );
   }),
 );

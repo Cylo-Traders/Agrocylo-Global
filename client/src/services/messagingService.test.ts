@@ -74,6 +74,33 @@ describe('messaging API contract', () => {
     expect(conversations[0].lastMessage).toBeUndefined();
   });
 
+  it('populates per-participant unread counts from the conversation summary', async () => {
+    const base = {
+      campaignId: 'campaign-id',
+      farmerAddress: 'GFarmer',
+      investorAddress: 'GInvestor',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-02T00:00:00.000Z',
+      isArchived: false,
+      lastMessage: null,
+    };
+    apiRequest.mockResolvedValueOnce([
+      { ...base, id: 'unread', unreadCount: 3 },
+      { ...base, id: 'read', unreadCount: 0 },
+      { ...base, id: 'legacy' },
+      { ...base, id: 'invalid', unreadCount: -1 },
+    ]);
+
+    const conversations = await fetchConversations();
+
+    expect(conversations.map(({ id, unreadCount }) => [id, unreadCount])).toEqual([
+      ['unread', 3],
+      ['read', 0],
+      ['legacy', 0],
+      ['invalid', 0],
+    ]);
+  });
+
   it('returns an empty conversation list and preserves unauthorized errors', async () => {
     apiRequest.mockResolvedValueOnce([]);
     await expect(fetchConversations()).resolves.toEqual([]);

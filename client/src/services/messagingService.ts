@@ -142,6 +142,9 @@ export async function fetchConversations(): Promise<Conversation[]> {
     updatedAt: string;
     isArchived: boolean;
     lastMessage: ApiMessage | null;
+    // Unread messages for the authenticated participant only, derived on the
+    // server from that participant's own read state.
+    unreadCount?: number;
   }[]>(CONVERSATIONS_API);
   return conversations.map((conversation) => {
     const participants = [
@@ -157,10 +160,14 @@ export async function fetchConversations(): Promise<Conversation[]> {
       updatedAt: new Date(conversation.updatedAt),
       participants,
       lastMessage,
-      unreadCount: 0,
+      unreadCount: normalizeUnreadCount(conversation.unreadCount),
       isMuted: false,
     };
   });
+}
+
+function normalizeUnreadCount(value: unknown): number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : 0;
 }
 
 interface ApiMessage {
