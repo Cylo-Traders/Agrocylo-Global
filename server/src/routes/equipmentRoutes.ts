@@ -3,6 +3,12 @@ import type { Request, Response, NextFunction } from 'express';
 import { prisma } from '../config/database.js';
 import { ApiError } from '../http/errors.js';
 import { requireWallet, requireAnyRole, type WalletRequest } from '../middleware/walletAuth.js';
+import {
+  DEPOSIT_STATUS,
+  getRentalDepositSettlements,
+  hasPositiveDeposit,
+  returnEquipmentAndSettleDeposit,
+} from '../services/equipmentRentalService.js';
 
 const router = Router();
 
@@ -169,6 +175,13 @@ router.post(
           status: 'ACTIVE',
           depositAmount: listing.depositAmount,
           depositRefunded: false,
+          depositStatus: hasPositiveDeposit(listing.depositAmount)
+            ? DEPOSIT_STATUS.HELD
+            : DEPOSIT_STATUS.NONE,
+          ...(typeof req.body.depositEscrowOrderId === 'string' &&
+          req.body.depositEscrowOrderId.trim()
+            ? { depositEscrowOrderId: req.body.depositEscrowOrderId.trim() }
+            : {}),
         },
       });
     });
@@ -214,20 +227,48 @@ router.post(
         throw new ApiError(400, 'Already Returned', 'This rental has already been returned');
       }
 
-      const updatedRental = await prisma.equipmentRental.update({
-        where: { id },
-        data: {
-          status: 'RETURNED',
-          depositRefunded: confirmCondition,
-        },
+      const result = await returnEquipmentAndSettleDeposit({
+        rentalId: id,
+        callerWallet: req.walletAddress,
+        callerRole: req.walletRole,
+        confirmCondition,
+        damageReason,
+        idempotencyKey,
+        txHash,
+        signedXdr,
+        escrowOrderId,
       });
 
-      res.json({
-        rental: updatedRental,
-        message: confirmCondition
-          ? `Equipment returned successfully. Deposit of ${rental.depositAmount} ${rental.listing.currency} refunded.`
-          : `Equipment returned. Deposit withheld pending damage inspection.`,
+      res.status(result.httpStatus).json({
+        rental: result.rental,
+        settlement: result.settlement,
+        idempotent: result.idempotent,
+        retryable: result.retryable,
+        message: result.message,
+        ...(result.error ? { error: result.error } : {}),
       });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// Inspect deposit settlement status and audit history for a rental
+router.get(
+  '/equipment/rentals/:id/deposit',
+  requireWallet,
+  async (req: WalletRequest, res: Response, next: NextFunction) => {
+    try {
+      if (!req.walletAddress) {
+        throw new ApiError(401, 'Unauthorized', 'Missing authenticated wallet');
+      }
+
+      const audit = await getRentalDepositSettlements(
+        String(req.params.id ?? ''),
+        req.walletAddress,
+        req.walletRole
+      );
+      res.json(audit);
     } catch (err) {
       next(err);
     }
