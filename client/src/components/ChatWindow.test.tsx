@@ -23,6 +23,7 @@ function renderChat(
   onSearch: (query: string) => Promise<Message[]>,
   messages: Message[] = [],
   onReport?: (messageId: string, reason: string) => Promise<void> | void,
+  onBack?: () => void,
 ) {
   const container = document.createElement('div');
   document.body.append(container);
@@ -40,6 +41,7 @@ function renderChat(
     onDelete: vi.fn(),
     onReact: vi.fn(),
     onTyping: vi.fn(),
+    onBack,
     onReport,
     onSearch,
   })));
@@ -175,5 +177,18 @@ describe('ChatWindow message reporting', () => {
     expect(screen.getByRole('dialog')).not.toBeNull();
     expect(screen.getByRole('alert').textContent).toContain('Network error');
     expect((screen.getByLabelText('Reason') as HTMLTextAreaElement).value).toBe('Harassment');
+  });
+
+  it('renders a mobile back control when onBack is provided and invokes it', async () => {
+    const onBack = vi.fn();
+    renderChat(vi.fn(), [message], undefined, onBack);
+
+    const backButton = screen.getByRole('button', { name: 'Back to conversations' });
+    expect(backButton.className).toContain('md:hidden');
+
+    await act(async () => {
+      fireEvent.click(backButton);
+    });
+    expect(onBack).toHaveBeenCalledTimes(1);
   });
 });
