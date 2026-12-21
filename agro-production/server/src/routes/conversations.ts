@@ -60,6 +60,14 @@ const ReportMessageSchema = z.object({
   reason: z.string().min(1).max(1000),
 });
 
+// Issue #1557: body for POST /conversations/:id/read. `messageId` is
+// optional so a client can simply mark "caught up to now" without
+// knowing the latest message id; when provided it must be a message
+// that actually belongs to this conversation (checked below).
+const MarkReadSchema = z.object({
+  messageId: z.string().uuid().optional(),
+});
+
 // Response schemas
 const MessageResponseSchema = z.object({
   id: z.string().uuid(),
@@ -104,6 +112,14 @@ const MessageReportResponseSchema = z.object({
   messageId: z.string(),
   reporterAddress: z.string(),
   reason: z.string(),
+});
+
+const ReadStateResponseSchema = z.object({
+  id: z.string(),
+  conversationId: z.string(),
+  participantAddress: z.string(),
+  lastReadMessageId: z.string().nullable(),
+  lastReadAt: z.string().datetime(),
 });
 
 // Message rate limiter per wallet
@@ -418,6 +434,26 @@ router.get(
       const cursorMessage = await prisma.message.findUnique({
         where: { id: cursor },
       });
+      // Issue #1558: a cursor is only valid for the conversation it was
+      // issued for. Without this check, a cursor minted while paging
+      // conversation A could be replayed on conversation B's endpoint —
+      // the cursor's `createdAt` would still be used to bound B's
+      // query, letting a caller probe the timing/ordering of a
+      // conversation they are not a participant of, and in general
+      // break the pagination contract that a cursor names a position
+      // *within* one conversation. Reject the request outright instead
+      // of silently ignoring the mismatched cursor, so a client cannot
+      // be misled into thinking it fetched a real "next page".
+      if (cursorMessage && cursorMessage.conversationId !== id) {
+        problemDetail(
+          res,
+          req,
+          400,
+          'Invalid Cursor',
+          'This pagination cursor was not issued for this conversation',
+        );
+        return;
+      }
       if (cursorMessage) {
         skip = 1;
         where.createdAt = {
@@ -576,13 +612,19 @@ router.patch(
       where: { id: messageId },
     });
 
-    if (!message) {
+    if (!message || message.conversationId !== id) {
+      // Issue #1556: a message id that exists but belongs to a
+      // *different* conversation must be treated the same as "not
+      // found" for this conversation — otherwise a wallet that is a
+      // sender in conversation B, and merely a participant of
+      // conversation A, could edit a message that actually lives in B
+      // by addressing it through A's URL.
       problemDetail(
         res,
         req,
         404,
         'Message Not Found',
-        `No message with id ${messageId}`,
+        `No message with id ${messageId} in conversation ${id}`,
       );
       return;
     }
@@ -645,13 +687,16 @@ router.delete(
       where: { id: messageId },
     });
 
-    if (!message) {
+    if (!message || message.conversationId !== id) {
+      // Issue #1556: same cross-conversation ownership check as edit —
+      // a message belonging to another conversation is not addressable
+      // through this conversation's delete route.
       problemDetail(
         res,
         req,
         404,
         'Message Not Found',
-        `No message with id ${messageId}`,
+        `No message with id ${messageId} in conversation ${id}`,
       );
       return;
     }
@@ -687,10 +732,92 @@ router.delete(
 );
 
 // POST /conversations/:id/read — mark conversation as read
+//
+// Issue #1557: this used to only bump the shared `conversations.updatedAt`
+// column, which both participants share and which carries no per-wallet
+// position — it cannot answer "has the farmer seen message X" vs "has the
+// investor seen message X" independently. It now also upserts a
+// `ConversationReadState` row keyed by (conversationId, the caller's own
+// wallet), persisting that participant's last-read message id (when given
+// and verified to belong to this conversation) and the time it was marked
+// read.
 router.post(
   '/conversations/:id/read',
   requireWallet,
   validateParams(ConversationIdParamSchema),
+  validateBody(MarkReadSchema),
+  asyncHandler(async (req: WalletRequest, res: Response) => {
+    const walletAddress = req.walletAddress!;
+    const { id } = req.params;
+    const { messageId } = req.body as z.infer<typeof MarkReadSchema>;
+
+    const participantCheck = await checkParticipant(id, walletAddress);
+    if (!participantCheck) {
+      problemDetail(
+        res,
+        req,
+        403,
+        'Forbidden',
+        'You do not have access to this conversation',
+      );
+      return;
+    }
+
+    if (messageId) {
+      // Same cross-conversation ownership rule as #1556/#1558: a
+      // last-read marker can only point at a message that actually
+      // belongs to this conversation.
+      const message = await prisma.message.findUnique({
+        where: { id: messageId },
+      });
+      if (!message || message.conversationId !== id) {
+        problemDetail(
+          res,
+          req,
+          404,
+          'Message Not Found',
+          `No message with id ${messageId} in conversation ${id}`,
+        );
+        return;
+      }
+    }
+
+    const participantAddress = walletAddress.toLowerCase();
+    const [, readState] = await prisma.$transaction([
+      prisma.conversation.update({
+        where: { id },
+        data: { updatedAt: new Date() },
+      }),
+      prisma.conversationReadState.upsert({
+        where: {
+          conversationId_participantAddress: {
+            conversationId: id,
+            participantAddress,
+          },
+        },
+        update: {
+          lastReadMessageId: messageId ?? undefined,
+          lastReadAt: new Date(),
+        },
+        create: {
+          conversationId: id,
+          participantAddress,
+          lastReadMessageId: messageId,
+          lastReadAt: new Date(),
+        },
+      }),
+    ]);
+
+    jsonValidated(res, ReadStateResponseSchema, 200, readState);
+  }),
+);
+
+// GET /conversations/:id/read — this participant's own last-read position
+router.get(
+  '/conversations/:id/read',
+  requireWallet,
+  validateParams(ConversationIdParamSchema),
+  validateResponse(ReadStateResponseSchema.nullable()),
   asyncHandler(async (req: WalletRequest, res: Response) => {
     const walletAddress = req.walletAddress!;
     const { id } = req.params;
@@ -707,12 +834,16 @@ router.post(
       return;
     }
 
-    const conversation = await prisma.conversation.update({
-      where: { id },
-      data: { updatedAt: new Date() },
+    const readState = await prisma.conversationReadState.findUnique({
+      where: {
+        conversationId_participantAddress: {
+          conversationId: id,
+          participantAddress: walletAddress.toLowerCase(),
+        },
+      },
     });
 
-    jsonValidated(res, ConversationResponseSchema, 200, conversation);
+    jsonValidated(res, ReadStateResponseSchema.nullable(), 200, readState);
   }),
 );
 
@@ -800,13 +931,17 @@ router.post(
       where: { id: messageId },
     });
 
-    if (!message) {
+    if (!message || message.conversationId !== id) {
+      // Issue #1556: reporting is scoped to the conversation in the
+      // URL too — a reporter must be a participant of the conversation
+      // the message actually belongs to, not merely a participant of
+      // *some* conversation plus knowledge of a message id.
       problemDetail(
         res,
         req,
         404,
         'Message Not Found',
-        `No message with id ${messageId}`,
+        `No message with id ${messageId} in conversation ${id}`,
       );
       return;
     }
