@@ -1,4 +1,5 @@
 import { calculateMovingAverage } from "@/services/priceService";
+import { apiRequest } from "@/lib/apiHelper";
 
 export interface PriceIndexPoint {
   period: string;
@@ -68,6 +69,29 @@ export interface ObservedYieldPoint {
   source?: string;
 }
 
+export interface ForecastObservationResponse {
+  priceObservations: ObservedPricePoint[];
+  yieldEstimates: ObservedYieldPoint[];
+}
+
+/**
+ * Load timestamped, provenanced forecast inputs for the authenticated farmer.
+ * Price observations are recorded sale history; yield inputs are estimates
+ * from crop plans and never carry observed actuals.
+ */
+export async function fetchForecastObservations(params: {
+  crop?: string | null;
+  region?: string | null;
+  currency?: string | null;
+} = {}): Promise<ForecastObservationResponse> {
+  const query = new URLSearchParams();
+  if (params.crop?.trim()) query.set("crop", params.crop.trim());
+  if (params.region?.trim()) query.set("region", params.region.trim());
+  if (params.currency?.trim()) query.set("currency", params.currency.trim());
+  const suffix = query.toString() ? `?${query.toString()}` : "";
+  return apiRequest<ForecastObservationResponse>(`/forecast/observations${suffix}`);
+}
+
 /**
  * Build a regional price-index series from timestamped observed prices only.
  */
@@ -103,7 +127,7 @@ export function buildPriceIndexSeries(
   }));
 }
 
-/** Yield estimates from observed records only. No fabricated actuals. */
+/** Yield estimates from provenanced records only. No fabricated actuals. */
 export function buildYieldEstimates(
   crop: string,
   observations: ObservedYieldPoint[],
