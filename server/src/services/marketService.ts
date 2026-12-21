@@ -3,7 +3,6 @@ import { prisma } from '../config/database.js';
 const UNITS = ['kg', 'bag', 'crate', 'piece', 'litre', 'dozen', 'bunch'] as const;
 const UNKNOWN_UNIT = 'unknown';
 const UNKNOWN_CATEGORY = 'Uncategorized';
-type Unit = (typeof UNITS)[number];
 
 export interface DemandUnitSummary {
   unit: string;
@@ -20,18 +19,11 @@ function formatDemandQty(value: number): string {
   return String(Math.round(value * 1_000_000) / 1_000_000);
 }
 
-const MAX_ROWS = 1000;
-const BATCH_SIZE = 500;
+const BATCH_SIZE = 1000;
 const DEFAULT_INTENT_LIMIT = 50;
 const MAX_INTENT_LIMIT = 200;
-const CATEGORIES = ['Grains', 'Vegetables', 'Fruits', 'Legumes', 'Tubers', 'Other'] as const;
 
 type DemandRow = Awaited<ReturnType<typeof prisma.buyerDemand.findMany>>[number];
-
-function toUnit(value: string | null): Unit {
-  const v = value?.toLowerCase();
-  return (UNITS as readonly string[]).includes(v ?? '') ? (v as Unit) : 'kg';
-}
 
 function qty(row: DemandRow): number {
   const n = Number.parseFloat(row.quantityWanted ?? '');
@@ -97,6 +89,8 @@ async function lookupProductCategories(cropNames: string[]): Promise<Map<string,
   const products = await prisma.product.findMany({
     where: { name: { in: cropNames, mode: 'insensitive' } },
     select: { name: true, category: true },
+    // Newest listing wins when products of one name disagree on category.
+    orderBy: { createdAt: 'desc' },
   });
   for (const product of products ?? []) {
     const category = product.category?.trim();
@@ -115,7 +109,42 @@ function resolveRowCategory(row: DemandRow, productCategories: Map<string, strin
   return matched || UNKNOWN_CATEGORY;
 }
 
-async function formatBuyerIntents(rows: DemandRow[]) {
+function categoriesFor(rows: DemandRow[]) {
+  return lookupProductCategories([...new Set(rows.map((r) => r.cropName.trim()))]);
+}
+
+/** Known units in `UNITS` order, then other named units, then unknown. */
+function unitRank(unit: string): number {
+  if (unit === UNKNOWN_UNIT) return UNITS.length + 1;
+  const index = (UNITS as readonly string[]).indexOf(unit);
+  return index === -1 ? UNITS.length : index;
+}
+
+/** Totals and category breakdowns per unit. Quantities in different units are never added. */
+function summarizeByUnit(rows: DemandRow[], categories: Map<string, string>): DemandUnitSummary[] {
+  const byUnit = new Map<string, { total: number; byCategory: Map<string, number> }>();
+  for (const row of rows) {
+    const amount = qty(row);
+    if (amount === 0) continue;
+    const unit = normalizeDemandUnit(row.unit);
+    const bucket = byUnit.get(unit) ?? { total: 0, byCategory: new Map<string, number>() };
+    const category = resolveRowCategory(row, categories);
+    bucket.total += amount;
+    bucket.byCategory.set(category, (bucket.byCategory.get(category) ?? 0) + amount);
+    byUnit.set(unit, bucket);
+  }
+  return [...byUnit.entries()]
+    .sort(([a], [b]) => unitRank(a) - unitRank(b) || a.localeCompare(b))
+    .map(([unit, bucket]) => ({
+      unit,
+      total_volume: formatDemandQty(bucket.total),
+      category_breakdown: Object.fromEntries(
+        [...bucket.byCategory].map(([category, total]) => [category, formatDemandQty(total)])
+      ),
+    }));
+}
+
+async function formatBuyerIntents(rows: DemandRow[], categories: Map<string, string>) {
   const coords = await coordsByWallet(rows);
   const names = await prisma.profile.findMany({
     where: { walletAddress: { in: [...new Set(rows.map((r) => r.buyerWallet))] } },
@@ -126,9 +155,9 @@ async function formatBuyerIntents(rows: DemandRow[]) {
     id: r.id,
     buyer_name: nameByWallet.get(r.buyerWallet.toLowerCase()) ?? 'Buyer',
     product_name: r.cropName,
-    category: null,
+    category: categories.get(r.cropName.trim().toLowerCase()) ?? null,
     quantity: r.quantityWanted ?? '0',
-    unit: toUnit(r.unit),
+    unit: normalizeDemandUnit(r.unit),
     location: {
       region: r.region ?? 'Unknown',
       coordinates: coords.get(r.buyerWallet.toLowerCase()) ?? ([0, 0] as [number, number]),
@@ -143,10 +172,12 @@ async function formatBuyerIntents(rows: DemandRow[]) {
 
 function buildHeatMap(rows: DemandRow[], coords: Map<string, [number, number]>) {
   const groups = new Map<string, { weight: number; points: [number, number][] }>();
+  // Quantities are comparable only within one unit; with mixed units, count requests instead.
+  const sameUnit = new Set(rows.map((r) => normalizeDemandUnit(r.unit))).size <= 1;
   for (const r of rows) {
     if (!r.region) continue;
     const g = groups.get(r.region) ?? { weight: 0, points: [] };
-    g.weight += qty(r) || 1;
+    g.weight += sameUnit ? qty(r) || 1 : 1;
     const c = coords.get(r.buyerWallet.toLowerCase());
     if (c) g.points.push(c);
     groups.set(r.region, g);
@@ -163,14 +194,17 @@ function buildHeatMap(rows: DemandRow[], coords: Map<string, [number, number]>) 
   }));
 }
 
-function buildTrend(rows: DemandRow[], days: number) {
+/** Daily volume in a single unit, so the series never mixes units. */
+function buildTrend(rows: DemandRow[], days: number, unit: string) {
   const byDay = new Map<string, number>();
   for (let i = days - 1; i >= 0; i--) {
     byDay.set(new Date(Date.now() - i * 86_400_000).toISOString().slice(0, 10), 0);
   }
   for (const r of rows) {
     const day = r.createdAt.toISOString().slice(0, 10);
-    if (byDay.has(day)) byDay.set(day, byDay.get(day)! + qty(r));
+    if (byDay.has(day) && normalizeDemandUnit(r.unit) === unit) {
+      byDay.set(day, byDay.get(day)! + qty(r));
+    }
   }
   return [...byDay.entries()].map(([date, volume]) => ({ date, volume }));
 }
@@ -180,19 +214,23 @@ export async function getDemandData() {
   const since30d = Date.now() - 30 * 86_400_000;
   const recentRows = rows.filter((r) => r.createdAt.getTime() >= since30d);
   const coords = await coordsByWallet(rows);
-  const intents = await formatBuyerIntents(rows.slice(0, DEFAULT_INTENT_LIMIT));
+  const categories = await categoriesFor(rows);
+  const intents = await formatBuyerIntents(rows.slice(0, DEFAULT_INTENT_LIMIT), categories);
   const heatMap = buildHeatMap(rows, coords);
-  const trend = buildTrend(recentRows, 30);
 
-  const total = rows.reduce((sum, r) => sum + qty(r), 0);
-  const breakdown = Object.fromEntries(CATEGORIES.map((c) => [c, '0'])) as Record<
-    (typeof CATEGORIES)[number],
-    string
-  >;
-  // Demand rows carry no category, so all volume is reported under "Other".
-  breakdown.Other = String(total);
+  const totalsByUnit = summarizeByUnit(rows, categories);
+  // The headline figures describe one unit (kg when present); the rest are in totals_by_unit.
+  const primary = totalsByUnit[0] ?? { unit: 'kg', total_volume: '0', category_breakdown: {} };
+  const trend = buildTrend(recentRows, 30, primary.unit);
+
   return {
-    volume: { total_volume: String(total), unit: 'kg' as Unit, category_breakdown: breakdown },
+    volume: {
+      total_volume: primary.total_volume,
+      unit: primary.unit,
+      category_breakdown: primary.category_breakdown,
+      totals_by_unit: totalsByUnit,
+      has_mixed_units: totalsByUnit.length > 1,
+    },
     intents,
     intents_meta: {
       total: rows.length,
@@ -218,7 +256,7 @@ export async function getBuyerIntentsPage(limit = DEFAULT_INTENT_LIMIT, page = 1
     typeof prisma.buyerDemand.count === 'function'
       ? await prisma.buyerDemand.count()
       : skip + rows.length;
-  const items = await formatBuyerIntents(rows);
+  const items = await formatBuyerIntents(rows, await categoriesFor(rows));
   return {
     items,
     meta: {
@@ -245,5 +283,6 @@ export async function getHeatMap() {
 export async function getTrend(days: number) {
   const since = new Date(Date.now() - days * 86_400_000);
   const rows = await allDemands(since);
-  return buildTrend(rows, days);
+  const unit = summarizeByUnit(rows, new Map())[0]?.unit ?? 'kg';
+  return buildTrend(rows, days, unit);
 }
