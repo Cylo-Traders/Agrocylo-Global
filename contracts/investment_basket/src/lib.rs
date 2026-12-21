@@ -1026,24 +1026,14 @@ fn sweep_constituent(
     let token_client = token::Client::new(env, token);
     let balance_before: i128 = token_client.balance(&env.current_contract_address());
 
-    let reported = if let Some(amount) =
-        escrow_client::try_claim_returns(env, escrow_contract, constituent.campaign_id)
+    if escrow_client::try_claim_returns(env, escrow_contract, constituent.campaign_id).is_none()
+        && escrow_client::try_refund(env, escrow_contract, constituent.campaign_id).is_none()
     {
-        if amount > 0 { amount } else { 0 }
-    } else if let Some(amount) =
-        escrow_client::try_refund(env, escrow_contract, constituent.campaign_id)
-    {
-        if amount > 0 { amount } else { 0 }
-    } else {
-        return None;
-    };
-
-    if reported == 0 {
         return None;
     }
 
     let balance_after: i128 = token_client.balance(&env.current_contract_address());
-    let delta = balance_after.checked_sub(balance_before).unwrap_or(0);
+    let delta = balance_after.checked_sub(balance_before)?;
     if delta <= 0 {
         return None;
     }
