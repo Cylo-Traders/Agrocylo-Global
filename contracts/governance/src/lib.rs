@@ -849,13 +849,17 @@ impl GovernanceContract {
             .unwrap_or(0)
     }
 
+    /// Page through proposals. `start` is a 1-indexed proposal id and at most
+    /// `limit` (1..=50) proposals are returned, so `start=1, limit=10` yields
+    /// ids 1..=10. `start == 0` is rejected with `InvalidConfig` (ids begin at
+    /// 1), and a `start` beyond the proposal count returns an empty page.
     pub fn list_proposals(
         env: Env,
         start: u64,
         limit: u64,
     ) -> Result<Vec<Proposal>, GovernanceError> {
         let max_limit: u64 = 50;
-        if limit == 0 || limit > max_limit {
+        if start == 0 || limit == 0 || limit > max_limit {
             return Err(GovernanceError::InvalidConfig);
         }
         let count: u64 = env
@@ -864,11 +868,9 @@ impl GovernanceContract {
             .get(&DataKey::ProposalCount)
             .unwrap_or(0);
         let mut result: Vec<Proposal> = Vec::new(&env);
-        let end = count.min(start.saturating_add(limit));
+        // `limit >= 1` here, so `start + limit - 1` is the last id of the page.
+        let end = count.min(start.saturating_add(limit - 1));
         for id in start..=end {
-            if id == 0 {
-                continue;
-            }
             if let Some(p) = env
                 .storage()
                 .persistent()

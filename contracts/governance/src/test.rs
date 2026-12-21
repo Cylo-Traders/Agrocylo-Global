@@ -806,3 +806,74 @@ fn test_active_voting_count_follows_proposal_lifecycle() {
     );
     assert_eq!(active_voting_count(&t), 0);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1628: list_proposals returns at most `limit` proposals per page
+// ---------------------------------------------------------------------------
+
+fn propose_many(t: &TestEnv<'_>, n: u64) {
+    let gov_id = t.gov.address.clone();
+    let args = set_fee_config_args(&t.env, &gov_id, &Address::generate(&t.env), 500);
+    let name = Symbol::new(&t.env, "set_fee_config");
+    for _ in 0..n {
+        t.gov.propose(&t.voter1, &t.escrow.address, &name, &args);
+    }
+}
+
+#[test]
+fn test_list_proposals_limit_one_returns_single_proposal() {
+    let t = setup();
+    propose_many(&t, 3);
+    let page = t.gov.list_proposals(&1, &1);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page.get(0).unwrap().id, 1);
+    let page = t.gov.list_proposals(&2, &1);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page.get(0).unwrap().id, 2);
+}
+
+#[test]
+fn test_list_proposals_limit_fifty_is_bounded() {
+    let t = setup();
+    propose_many(&t, 51);
+    let first = t.gov.list_proposals(&1, &50);
+    assert_eq!(first.len(), 50);
+    assert_eq!(first.get(0).unwrap().id, 1);
+    assert_eq!(first.get(49).unwrap().id, 50);
+    // The final page holds only the remaining proposal.
+    let last = t.gov.list_proposals(&51, &50);
+    assert_eq!(last.len(), 1);
+    assert_eq!(last.get(0).unwrap().id, 51);
+}
+
+#[test]
+fn test_list_proposals_partial_final_page() {
+    let t = setup();
+    propose_many(&t, 5);
+    let page = t.gov.list_proposals(&4, &3);
+    assert_eq!(page.len(), 2);
+    assert_eq!(page.get(0).unwrap().id, 4);
+    assert_eq!(page.get(1).unwrap().id, 5);
+}
+
+#[test]
+fn test_list_proposals_start_beyond_count_is_empty() {
+    let t = setup();
+    propose_many(&t, 2);
+    assert_eq!(t.gov.list_proposals(&3, &10).len(), 0);
+    assert_eq!(t.gov.list_proposals(&1_000, &10).len(), 0);
+}
+
+#[test]
+fn test_list_proposals_rejects_start_zero_and_bad_limits() {
+    let t = setup();
+    propose_many(&t, 1);
+    for (start, limit) in [(0u64, 10u64), (1, 0), (1, 51)] {
+        let err = t
+            .gov
+            .try_list_proposals(&start, &limit)
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(err, GovernanceError::InvalidConfig);
+    }
+}
