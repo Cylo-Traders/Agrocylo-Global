@@ -936,3 +936,78 @@ fn test_expired_unqueued_proposal_without_quorum_is_rejected_once() {
     assert_eq!(err, GovernanceError::AlreadyQueued);
     assert_eq!(active_voting_count(&t), 0);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1631: approved targets are bounded and duplicate-free
+// ---------------------------------------------------------------------------
+
+fn try_propose_to_escrow(t: &TestEnv<'_>) -> bool {
+    let gov_id = t.gov.address.clone();
+    let args = set_fee_config_args(&t.env, &gov_id, &Address::generate(&t.env), 500);
+    t.gov
+        .try_propose(
+            &t.voter1,
+            &t.escrow.address,
+            &Symbol::new(&t.env, "set_fee_config"),
+            &args,
+        )
+        .is_ok()
+}
+
+#[test]
+fn test_approved_targets_valid_target_can_be_proposed() {
+    let t = setup();
+    assert!(try_propose_to_escrow(&t));
+}
+
+#[test]
+fn test_approved_targets_empty_set_rejects_cross_contract_proposals() {
+    let t = setup();
+    let empty: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(&t.env);
+    t.gov.set_approved_targets(&t.admin, &empty);
+    assert!(!try_propose_to_escrow(&t));
+}
+
+#[test]
+fn test_approved_targets_accepts_exactly_the_maximum() {
+    let t = setup();
+    let mut targets: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(&t.env);
+    for _ in 0..(crate::MAX_APPROVED_TARGETS - 1) {
+        targets.push_back(Address::generate(&t.env));
+    }
+    targets.push_back(t.escrow.address.clone());
+    assert_eq!(targets.len(), crate::MAX_APPROVED_TARGETS);
+    t.gov.set_approved_targets(&t.admin, &targets);
+    assert!(try_propose_to_escrow(&t));
+}
+
+#[test]
+fn test_approved_targets_over_limit_is_rejected_and_keeps_old_set() {
+    let t = setup();
+    let mut targets: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(&t.env);
+    for _ in 0..=crate::MAX_APPROVED_TARGETS {
+        targets.push_back(Address::generate(&t.env));
+    }
+    let err = t
+        .gov
+        .try_set_approved_targets(&t.admin, &targets)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, GovernanceError::InvalidConfig);
+    // The previously stored set (containing the escrow) is untouched.
+    assert!(try_propose_to_escrow(&t));
+}
+
+#[test]
+fn test_approved_targets_duplicate_is_rejected() {
+    let t = setup();
+    let dup = Address::generate(&t.env);
+    let targets = vec![&t.env, dup.clone(), t.escrow.address.clone(), dup];
+    let err = t
+        .gov
+        .try_set_approved_targets(&t.admin, &targets)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, GovernanceError::InvalidConfig);
+    assert!(try_propose_to_escrow(&t));
+}

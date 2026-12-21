@@ -185,6 +185,11 @@ const INSTANCE_TTL_EXTEND: u32 = 100_000;
 // Issue #851: Enforce minimum timelock (24 hours).
 const MIN_TIMELOCK_DELAY_SECS: u64 = 86400;
 
+/// Issue #1631: maximum number of approved cross-contract proposal targets.
+/// `validate_proposal_target` scans this list on every proposal, so bounding
+/// it keeps proposal creation cost constant as the allowlist is edited.
+pub const MAX_APPROVED_TARGETS: u32 = 20;
+
 // Extend instance storage TTL to prevent archival (Issue #777).
 fn bump_instance(env: &Env) {
     env.storage()
@@ -916,7 +921,10 @@ impl GovernanceContract {
     }
 
     /// Register the set of approved target contract addresses for cross-contract proposals.
-    /// Admin-only. Replaces the full set on each call (Issue #1566).
+    /// Admin-only. Replaces the full set on each call (Issue #1566). The set
+    /// holds at most `MAX_APPROVED_TARGETS` (20) addresses and must not contain
+    /// duplicates; otherwise the call fails with `InvalidConfig` and the
+    /// existing set is left unchanged (Issue #1631).
     pub fn set_approved_targets(
         env: Env,
         caller: Address,
@@ -926,6 +934,17 @@ impl GovernanceContract {
         let admin = read_admin(&env)?;
         if caller != admin {
             return Err(GovernanceError::NotAdmin);
+        }
+        if targets.len() > MAX_APPROVED_TARGETS {
+            return Err(GovernanceError::InvalidConfig);
+        }
+        for i in 0..targets.len() {
+            let a = targets.get_unchecked(i);
+            for j in (i + 1)..targets.len() {
+                if a == targets.get_unchecked(j) {
+                    return Err(GovernanceError::InvalidConfig);
+                }
+            }
         }
         env.storage()
             .instance()
