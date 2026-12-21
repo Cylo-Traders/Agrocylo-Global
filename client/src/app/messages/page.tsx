@@ -13,7 +13,7 @@ import { Button } from "@/components/ui/button";
 import { useMessaging } from '../../hooks/useMessaging';
 import ConversationList from '../../components/ConversationList';
 import ChatWindow from '../../components/ChatWindow';
-import { blockUser, muteConversation, archiveConversation } from '../../services/messagingService';
+import { blockUser, muteConversation, archiveConversation, reportMessage } from '../../services/messagingService';
 import { useWallet } from '../../hooks/useWallet';
 import { normalizeParticipantId } from '../../types/messaging';
 
@@ -77,10 +77,20 @@ export default function MessagesPage({ initialConversationId }: MessagesPageProp
     setActiveConversationId(undefined);
   };
 
+  const handleReport = async (messageId: string, reason: string) => {
+    if (!currentConversation) return;
+    await reportMessage(currentConversation.id, messageId, reason);
+  };
+
+  const showThread = Boolean(activeConversationId && currentConversation);
+
   return (
-    <div className="h-screen flex bg-gray-50">
+    <div className="h-screen flex bg-gray-50 overflow-x-hidden">
       {/* Sidebar - Conversation List */}
-      <div className="w-80 shrink-0">
+      <div
+        data-testid="conversation-list-pane"
+        className={`${showThread ? 'hidden md:block' : 'block'} w-full md:w-80 md:shrink-0 min-w-0 h-full`}
+      >
         <ConversationList
           conversations={conversations}
           currentUserId={currentUserId}
@@ -95,8 +105,11 @@ export default function MessagesPage({ initialConversationId }: MessagesPageProp
       </div>
 
       {/* Main Chat Area */}
-      <div className="flex-1 min-w-0">
-        {activeConversationId && currentConversation ? (
+      <div
+        data-testid="chat-thread-pane"
+        className={`${showThread ? 'flex' : 'hidden md:flex'} flex-1 flex-col min-w-0 w-full h-full`}
+      >
+        {showThread && currentConversation ? (
           <ChatWindow
             messages={messages}
             currentUserId={currentUserId}
@@ -112,12 +125,14 @@ export default function MessagesPage({ initialConversationId }: MessagesPageProp
             onDelete={deleteMessage}
             onReact={addReaction}
             onTyping={sendTyping}
+            onBack={() => setActiveConversationId(undefined)}
             onBlock={handleBlock}
+            onReport={handleReport}
             onMute={handleMute}
             onSearch={searchMessages}
           />
         ) : (
-          <div className="h-full flex items-center justify-center text-gray-400">
+          <div className="h-full w-full flex items-center justify-center text-gray-400 px-6">
             <div className="text-center">
               <svg className="w-16 h-16 mx-auto mb-4 text-gray-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />

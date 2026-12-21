@@ -3,9 +3,19 @@ import type { Request, Response, NextFunction } from 'express';
 import { prisma } from '../config/database.js';
 import { ApiError } from '../http/errors.js';
 import { requireWallet, requireAnyRole, type WalletRequest } from '../middleware/walletAuth.js';
-import { NEXT_CURSOR_HEADER, parsePageParams } from '../http/pagination.js';
+import {
+  DEPOSIT_STATUS,
+  getRentalDepositSettlements,
+  hasPositiveDeposit,
+  returnEquipmentAndSettleDeposit,
+} from '../services/equipmentRentalService.js';
 
 const router = Router();
+
+// Wallet addresses are case-insensitive for ownership checks.
+function sameWallet(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
+}
 
 // Create new Equipment/Input/Tool listing
 router.post(
@@ -119,17 +129,21 @@ router.get('/equipment/listings', async (req: Request, res: Response, next: Next
   }
 });
 
-// Rent equipment / tools with deposit
-router.post('/equipment/rent', async (req: Request, res: Response, next: NextFunction) => {
+// Rent equipment / tools with deposit. The renter is the authenticated wallet;
+// a body `renterWallet` is accepted only if it names that same wallet (#1545).
+router.post(
+  '/equipment/rent',
+  requireWallet,
+  async (req: WalletRequest, res: Response, next: NextFunction) => {
   try {
     const { listingId, renterWallet, startDate, endDate } = req.body;
+    const sessionWallet = req.walletAddress as string;
 
-    if (!listingId || !renterWallet || !startDate || !endDate) {
-      throw new ApiError(
-        400,
-        'Validation Error',
-        'listingId, renterWallet, startDate, and endDate are required'
-      );
+    if (!listingId || !startDate || !endDate) {
+      throw new ApiError(400, 'Validation Error', 'listingId, startDate, and endDate are required');
+    }
+    if (renterWallet && !sameWallet(String(renterWallet), sessionWallet)) {
+      throw new ApiError(403, 'Forbidden', 'renterWallet does not match the authenticated wallet');
     }
 
     const listing = await prisma.equipmentListing.findUnique({ where: { id: listingId } });
@@ -179,12 +193,19 @@ router.post('/equipment/rent', async (req: Request, res: Response, next: NextFun
       return tx.equipmentRental.create({
         data: {
           listingId,
-          renterWallet,
+          renterWallet: sessionWallet,
           startDate: start,
           endDate: end,
           status: 'ACTIVE',
           depositAmount: listing.depositAmount,
           depositRefunded: false,
+          depositStatus: hasPositiveDeposit(listing.depositAmount)
+            ? DEPOSIT_STATUS.HELD
+            : DEPOSIT_STATUS.NONE,
+          ...(typeof req.body.depositEscrowOrderId === 'string' &&
+          req.body.depositEscrowOrderId.trim()
+            ? { depositEscrowOrderId: req.body.depositEscrowOrderId.trim() }
+            : {}),
         },
       });
     });
@@ -193,15 +214,19 @@ router.post('/equipment/rent', async (req: Request, res: Response, next: NextFun
   } catch (err) {
     next(err);
   }
-});
+  }
+);
 
-// Return equipment and trigger deposit refund
+// Return equipment and trigger deposit refund. Only the renter or the lister may
+// return a rental; only the lister may withhold the deposit (#1545).
 router.post(
   '/equipment/rentals/:id/return',
-  async (req: Request, res: Response, next: NextFunction) => {
+  requireWallet,
+  async (req: WalletRequest, res: Response, next: NextFunction) => {
     try {
       const { id } = req.params;
       const { confirmCondition = true } = req.body;
+      const caller = req.walletAddress as string;
 
       const rental = await prisma.equipmentRental.findUnique({
         where: { id },
@@ -212,24 +237,62 @@ router.post(
         throw new ApiError(404, 'Not Found', 'Rental record not found');
       }
 
+      const isRenter = sameWallet(rental.renterWallet, caller);
+      const isLister = sameWallet(rental.listing.ownerWallet, caller);
+      if (!isRenter && !isLister) {
+        throw new ApiError(403, 'Forbidden', 'Only the renter or the lister can return this rental');
+      }
+      const withholdDeposit = confirmCondition === false || confirmCondition === 'false';
+      if (withholdDeposit && !isLister) {
+        throw new ApiError(403, 'Forbidden', 'Only the lister can withhold the deposit');
+      }
+
       if (rental.status === 'RETURNED') {
         throw new ApiError(400, 'Already Returned', 'This rental has already been returned');
       }
 
-      const updatedRental = await prisma.equipmentRental.update({
-        where: { id },
-        data: {
-          status: 'RETURNED',
-          depositRefunded: confirmCondition,
-        },
+      const result = await returnEquipmentAndSettleDeposit({
+        rentalId: id,
+        callerWallet: req.walletAddress,
+        callerRole: req.walletRole,
+        confirmCondition,
+        damageReason,
+        idempotencyKey,
+        txHash,
+        signedXdr,
+        escrowOrderId,
       });
 
-      res.json({
-        rental: updatedRental,
-        message: confirmCondition
-          ? `Equipment returned successfully. Deposit of ${rental.depositAmount} ${rental.listing.currency} refunded.`
-          : `Equipment returned. Deposit withheld pending damage inspection.`,
+      res.status(result.httpStatus).json({
+        rental: result.rental,
+        settlement: result.settlement,
+        idempotent: result.idempotent,
+        retryable: result.retryable,
+        message: result.message,
+        ...(result.error ? { error: result.error } : {}),
       });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// Inspect deposit settlement status and audit history for a rental
+router.get(
+  '/equipment/rentals/:id/deposit',
+  requireWallet,
+  async (req: WalletRequest, res: Response, next: NextFunction) => {
+    try {
+      if (!req.walletAddress) {
+        throw new ApiError(401, 'Unauthorized', 'Missing authenticated wallet');
+      }
+
+      const audit = await getRentalDepositSettlements(
+        String(req.params.id ?? ''),
+        req.walletAddress,
+        req.walletRole
+      );
+      res.json(audit);
     } catch (err) {
       next(err);
     }

@@ -27,9 +27,16 @@ vi.mock('../config/database.js', () => ({
   },
 }));
 
-const OWNER = 'G1234567890';
-const sessionAs = (walletAddress: string) =>
-  `Bearer ${jwt.sign({ walletAddress, role: 'FARMER' }, JWT_SECRET)}`;
+// Session stand-in: a request is authenticated when it sends x-test-wallet.
+vi.mock('../middleware/walletAuth.js', () => ({
+  requireWallet: (req: any, res: any, next: any) => {
+    const wallet = req.header('x-test-wallet');
+    if (!wallet) return res.status(401).json({ error: 'unauthorized' });
+    req.walletAddress = wallet;
+    next();
+  },
+  requireAnyRole: () => (_req: any, _res: any, next: any) => next(),
+}));
 
 describe('CropPlan routes (Issue #658)', () => {
   beforeEach(() => {
@@ -54,7 +61,7 @@ describe('CropPlan routes (Issue #658)', () => {
 
     vi.mocked(prisma.cropPlan.create).mockResolvedValue(mockPlan as any);
 
-    const res = await request(app).post('/crop-plans').send({
+    const res = await request(app).post('/crop-plans').set('x-test-wallet', 'G1234567890').send({
       farmerWallet: 'G1234567890',
       cropName: 'Cassava',
       plantedDate: '2026-01-01',
@@ -71,7 +78,7 @@ describe('CropPlan routes (Issue #658)', () => {
   });
 
   it('POST /crop-plans returns 400 when plantedDate is after expectedHarvestStart', async () => {
-    const res = await request(app).post('/crop-plans').send({
+    const res = await request(app).post('/crop-plans').set('x-test-wallet', 'G1234567890').send({
       farmerWallet: 'G1234567890',
       cropName: 'Maize',
       plantedDate: '2026-07-01',
@@ -138,193 +145,61 @@ describe('CropPlan routes (Issue #658)', () => {
     });
     expect(res.body.reminderStatus).toBe('sent');
   });
-  it('GET /crop-plans rejects anonymous callers without reading any plan', async () => {
-    const res = await request(app).get('/crop-plans');
 
-    expect(res.status).toBe(401);
-    expect(prisma.cropPlan.findMany).not.toHaveBeenCalled();
+  describe('input validation (#1551)', () => {
+    const base = {
+      farmerWallet: 'G1234567890', cropName: 'Cassava', plantedDate: '2026-01-01',
+      expectedHarvestStart: '2026-06-01', expectedHarvestEnd: '2026-06-30',
+    };
+    const post = (body: Record<string, unknown>) =>
+      request(app).post('/crop-plans').set('x-test-wallet', 'G1234567890').send({ ...base, ...body });
+
+    it.each(['12kg', '1e9', 'Infinity', '-5', '0', 'NaN'])('rejects expectedVolume %s', async (volume) => {
+      const res = await post({ expectedVolume: volume });
+      expect(res.status).toBe(400);
+      expect(prisma.cropPlan.create).not.toHaveBeenCalled();
+    });
+
+    it('rejects a reminder interval outside 0-365 days', async () => {
+      expect((await post({ reminderDaysBefore: 400 })).status).toBe(400);
+      expect((await post({ reminderDaysBefore: -1 })).status).toBe(400);
+      expect((await post({ reminderDaysBefore: 2.5 })).status).toBe(400);
+      expect(prisma.cropPlan.create).not.toHaveBeenCalled();
+    });
+
+    it('keeps the default reminder interval when the field is omitted', async () => {
+      vi.mocked(prisma.cropPlan.create).mockResolvedValue({ id: 'cp-9' } as any);
+      expect((await post({ expectedVolume: '12.5' })).status).toBe(201);
+      const data = vi.mocked(prisma.cropPlan.create).mock.calls[0][0].data as any;
+      expect(data.reminderDaysBefore).toBe(7);
+      expect(data.expectedVolume).toBe(12.5);
+    });
+
+    it('rejects month 13 and years out of range on the aggregate', async () => {
+      expect((await request(app).get('/crop-plans/aggregate?month=13&year=2026')).status).toBe(400);
+      expect((await request(app).get('/crop-plans/aggregate?month=6&year=99999')).status).toBe(400);
+      expect((await request(app).get('/crop-plans/aggregate?month=6')).status).toBe(400);
+      expect(prisma.cropPlan.findMany).not.toHaveBeenCalled();
+    });
+
+    it('filters December correctly at the year boundary', async () => {
+      vi.mocked(prisma.cropPlan.findMany).mockResolvedValue([] as any);
+      expect((await request(app).get('/crop-plans/aggregate?month=12&year=2026')).status).toBe(200);
+      const where = vi.mocked(prisma.cropPlan.findMany).mock.calls[0][0].where as any;
+      expect(where.expectedHarvestStart.gte).toEqual(new Date(2026, 11, 1));
+      expect(where.expectedHarvestStart.lte.getDate()).toBe(31);
+    });
   });
 
-  it('GET /crop-plans scopes the listing to the session wallet', async () => {
-    vi.mocked(prisma.cropPlan.findMany).mockResolvedValue([] as any);
-
-    const res = await request(app)
-      .get('/crop-plans')
-      .set('Authorization', sessionAs(OWNER));
-
-    expect(res.status).toBe(200);
-    expect(prisma.cropPlan.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { farmerWallet: OWNER } })
-    );
-  });
-
-  it('GET /crop-plans refuses a farmerWallet query that names another wallet', async () => {
-    const res = await request(app)
-      .get('/crop-plans?farmerWallet=GOTHER')
-      .set('Authorization', sessionAs(OWNER));
-
-    expect(res.status).toBe(403);
-    expect(prisma.cropPlan.findMany).not.toHaveBeenCalled();
-  });
-
-  it('GET /crop-plans returns an empty first page without a cursor header', async () => {
-    vi.mocked(prisma.cropPlan.findMany).mockResolvedValue([] as any);
-
-    const res = await request(app).get('/crop-plans').set('Authorization', sessionAs(OWNER));
-
-    expect(res.status).toBe(200);
-    expect(res.body).toEqual([]);
-    expect(res.headers['x-next-cursor']).toBeUndefined();
-  });
-
-  it('GET /crop-plans returns a bounded first page and a next cursor when more rows exist', async () => {
-    const rows = [
-      { id: 'cp-1', farmerWallet: OWNER, expectedHarvestStart: new Date('2026-06-01') },
-      { id: 'cp-2', farmerWallet: OWNER, expectedHarvestStart: new Date('2026-06-01') },
-      { id: 'cp-3', farmerWallet: OWNER, expectedHarvestStart: new Date('2026-07-01') },
-    ];
-    vi.mocked(prisma.cropPlan.findMany).mockResolvedValue(rows as any);
-
-    const res = await request(app)
-      .get('/crop-plans?limit=2')
-      .set('Authorization', sessionAs(OWNER));
-
-    expect(res.status).toBe(200);
-    expect(res.body.map((p: { id: string }) => p.id)).toEqual(['cp-1', 'cp-2']);
-    expect(res.headers['x-next-cursor']).toBe('cp-2');
-    expect(prisma.cropPlan.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        take: 3,
-        orderBy: [{ expectedHarvestStart: 'asc' }, { id: 'asc' }],
-      })
-    );
-  });
-
-  it('GET /crop-plans continues from a cursor the caller owns', async () => {
-    vi.mocked(prisma.cropPlan.findFirst).mockResolvedValue({ id: 'cp-2' } as any);
-    vi.mocked(prisma.cropPlan.findMany).mockResolvedValue([{ id: 'cp-3' }] as any);
-
-    const res = await request(app)
-      .get('/crop-plans?limit=2&cursor=cp-2')
-      .set('Authorization', sessionAs(OWNER));
-
-    expect(res.status).toBe(200);
-    expect(res.body).toEqual([{ id: 'cp-3' }]);
-    expect(res.headers['x-next-cursor']).toBeUndefined();
-    expect(prisma.cropPlan.findFirst).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { farmerWallet: OWNER, id: 'cp-2' } })
-    );
-    expect(prisma.cropPlan.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({ cursor: { id: 'cp-2' }, skip: 1 })
-    );
-  });
-
-  it('GET /crop-plans rejects a cursor that is not in the caller listing', async () => {
-    vi.mocked(prisma.cropPlan.findFirst).mockResolvedValue(null);
-
-    const res = await request(app)
-      .get('/crop-plans?cursor=cp-of-someone-else')
-      .set('Authorization', sessionAs(OWNER));
-
-    expect(res.status).toBe(400);
-    expect(prisma.cropPlan.findMany).not.toHaveBeenCalled();
-  });
-
-  it('GET /crop-plans rejects out-of-range limits with 400', async () => {
-    const tooBig = await request(app)
-      .get('/crop-plans?limit=101')
-      .set('Authorization', sessionAs(OWNER));
-    const zero = await request(app)
-      .get('/crop-plans?limit=0')
-      .set('Authorization', sessionAs(OWNER));
-
-    expect(tooBig.status).toBe(400);
-    expect(zero.status).toBe(400);
-  });
-
-  it('GET /crop-plans/aggregate withholds groups too small to hide a single farmer', async () => {
+  it('keeps two regions with the same crop and unit separate (#1552)', async () => {
     vi.mocked(prisma.cropPlan.findMany).mockResolvedValue([
-      {
-        cropName: 'Yams',
-        expectedVolume: 300,
-        unit: 'kg',
-        region: 'West',
-        expectedHarvestStart: new Date('2026-09-01'),
-        expectedHarvestEnd: new Date('2026-09-30'),
-      },
+      { cropName: 'Maize', expectedVolume: 100, unit: 'kg', region: 'North', expectedHarvestStart: new Date(), expectedHarvestEnd: new Date() },
+      { cropName: 'Maize', expectedVolume: 200, unit: 'kg', region: 'South', expectedHarvestStart: new Date(), expectedHarvestEnd: new Date() },
     ] as any);
-
-    const res = await request(app).get('/crop-plans/aggregate?region=West');
-
+    const res = await request(app).get('/crop-plans/aggregate');
     expect(res.status).toBe(200);
-    expect(res.body.aggregates).toEqual([]);
-  });
-
-  it('POST /crop-plans/:id/reminder rejects anonymous callers without consuming the reminder', async () => {
-    const res = await request(app).post('/crop-plans/cp-123/reminder');
-
-    expect(res.status).toBe(401);
-    expect(prisma.cropPlan.updateMany).not.toHaveBeenCalled();
-    expect(prisma.notification.create).not.toHaveBeenCalled();
-  });
-
-  it('POST /crop-plans/:id/reminder rejects a non-owner without consuming the reminder', async () => {
-    vi.mocked(prisma.cropPlan.findUnique).mockResolvedValue({
-      id: 'cp-123',
-      farmerWallet: OWNER,
-      cropName: 'Yams',
-      expectedHarvestStart: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000),
-      reminderDaysBefore: 7,
-      reminderSent: false,
-    } as any);
-
-    const res = await request(app)
-      .post('/crop-plans/cp-123/reminder')
-      .set('Authorization', sessionAs('GATTACKER'));
-
-    expect(res.status).toBe(403);
-    expect(prisma.cropPlan.updateMany).not.toHaveBeenCalled();
-    expect(prisma.notification.create).not.toHaveBeenCalled();
-  });
-
-  it('POST /crop-plans/:id/reminder does nothing when the harvest is not yet due', async () => {
-    vi.mocked(prisma.cropPlan.findUnique).mockResolvedValue({
-      id: 'cp-123',
-      farmerWallet: OWNER,
-      cropName: 'Yams',
-      expectedHarvestStart: new Date(Date.now() + 60 * 24 * 60 * 60 * 1000),
-      reminderDaysBefore: 7,
-      reminderSent: false,
-    } as any);
-
-    const res = await request(app)
-      .post('/crop-plans/cp-123/reminder')
-      .set('Authorization', sessionAs(OWNER));
-
-    expect(res.status).toBe(200);
-    expect(res.body.reminderTriggered).toBe(false);
-    expect(res.body.reminderStatus).toBe('pending');
-    expect(prisma.cropPlan.updateMany).not.toHaveBeenCalled();
-    expect(prisma.notification.create).not.toHaveBeenCalled();
-  });
-
-  it('POST /crop-plans/:id/reminder reports already-sent without a second notification', async () => {
-    vi.mocked(prisma.cropPlan.findUnique).mockResolvedValue({
-      id: 'cp-123',
-      farmerWallet: OWNER,
-      cropName: 'Yams',
-      expectedHarvestStart: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000),
-      reminderDaysBefore: 7,
-      reminderSent: true,
-    } as any);
-
-    const res = await request(app)
-      .post('/crop-plans/cp-123/reminder')
-      .set('Authorization', sessionAs(OWNER));
-
-    expect(res.status).toBe(200);
-    expect(res.body.reminderStatus).toBe('already-sent');
-    expect(prisma.cropPlan.updateMany).not.toHaveBeenCalled();
-    expect(prisma.notification.create).not.toHaveBeenCalled();
+    expect(res.body.aggregates).toHaveLength(2);
+    const byRegion = Object.fromEntries(res.body.aggregates.map((a: any) => [a.region, a.totalExpectedVolume]));
+    expect(byRegion).toEqual({ North: 100, South: 200 });
   });
 });

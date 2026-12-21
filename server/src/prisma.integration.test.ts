@@ -67,16 +67,36 @@ describe('Prisma schema/migration parity (Issue #684)', () => {
         depositAmount: listing.depositAmount,
       },
     });
+    expect(rental.depositStatus).toBe('HELD');
+    expect(rental.depositRefunded).toBe(false);
+
+    const settlement = await prisma.equipmentDepositSettlement.create({
+      data: {
+        rentalId: rental.id,
+        idempotencyKey: `test-settle-${randomUUID()}`,
+        action: 'REFUND',
+        status: 'PENDING',
+        amount: listing.depositAmount,
+        currency: listing.currency,
+        recipientWallet: rental.renterWallet,
+        authorizedBy: ownerWallet,
+      },
+    });
 
     const withRentals = await prisma.equipmentListing.findUnique({
       where: { id: listing.id },
-      include: { rentals: true },
+      include: { rentals: { include: { depositSettlements: true } } },
     });
     expect(withRentals?.rentals.map((r) => r.id)).toContain(rental.id);
+    expect(withRentals?.rentals[0]?.depositSettlements.map((s) => s.id)).toContain(settlement.id);
 
     await prisma.equipmentListing.delete({ where: { id: listing.id } });
     const orphanRental = await prisma.equipmentRental.findUnique({ where: { id: rental.id } });
     expect(orphanRental).toBeNull();
+    const orphanSettlement = await prisma.equipmentDepositSettlement.findUnique({
+      where: { id: settlement.id },
+    });
+    expect(orphanSettlement).toBeNull();
   });
 
   it('issues only one fee credit for concurrent confirmed activity', async () => {

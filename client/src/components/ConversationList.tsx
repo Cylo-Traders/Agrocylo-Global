@@ -39,7 +39,7 @@ export default function ConversationList({
   };
 
   return (
-    <div className="w-full h-full bg-white border-r border-gray-200 flex flex-col">
+    <div className="w-full min-w-0 h-full bg-white md:border-r md:border-gray-200 flex flex-col overflow-hidden">
       <div className="p-4 border-b border-gray-200">
         <h2 className="text-lg font-semibold text-gray-900">Messages</h2>
         <p className="text-sm text-gray-500 mt-1">{conversations.length} conversations</p>

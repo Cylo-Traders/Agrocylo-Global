@@ -8,6 +8,7 @@ import {
   fetchConversations,
   fetchMessages,
   messagingSocket,
+  reportMessage,
   sendMessage,
 } from './messagingService';
 
@@ -153,5 +154,33 @@ describe('messaging API contract', () => {
     expect(new URL(MockWebSocket.instances[1].url).pathname).toBe('/ws');
     messagingSocket.disconnect();
     vi.useRealTimers();
+  });
+
+  it('reports a message using the server route and reason body', async () => {
+    apiRequest.mockResolvedValueOnce({
+      id: 'report-id',
+      messageId: 'message-id',
+      reporterAddress: 'ginvestor',
+      reason: 'Spam solicitation',
+    });
+
+    await reportMessage('conversation-id', 'message-id', 'Spam solicitation');
+
+    expect(apiRequest).toHaveBeenCalledWith(
+      '/api/v1/conversations/conversation-id/messages/message-id/report',
+      {
+        method: 'POST',
+        body: { reason: 'Spam solicitation' },
+      },
+    );
+  });
+
+  it('propagates errors when reporting a message fails', async () => {
+    const failure = new Error('Report failed');
+    apiRequest.mockRejectedValueOnce(failure);
+
+    await expect(
+      reportMessage('conversation-id', 'message-id', 'Abusive content'),
+    ).rejects.toBe(failure);
   });
 });

@@ -102,12 +102,13 @@ describe('GET /group-orders (#1257)', () => {
     ]);
     const res = await request(makeApp()).get('/group-orders');
     expect(res.status).toBe(200);
-    expect(res.body).toHaveLength(1);
+    expect(res.body.orders).toHaveLength(1);
+    expect(res.body.nextCursor).toBeUndefined();
     expect(mockFindMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { status: 'OPEN' },
         orderBy: { createdAt: 'desc' },
-        take: 100,
+        take: 101,
       }),
     );
   });
@@ -116,7 +117,27 @@ describe('GET /group-orders (#1257)', () => {
     mockFindMany.mockResolvedValue([]);
     const res = await request(makeApp()).get('/group-orders');
     expect(res.status).toBe(200);
-    expect(res.body).toEqual([]);
+    expect(res.body).toEqual({ orders: [] });
+  });
+
+  it('returns a nextCursor and stops short of the limit when more pages exist', async () => {
+    const now = new Date();
+    const rows = Array.from({ length: 101 }, (_, i) => ({
+      id: `00000000-0000-0000-0000-00000000${String(i).padStart(4, '0')}`,
+      productName: 'Tomatoes',
+      pricePerUnit: '1000',
+      targetQuantity: 10,
+      currentQuantity: 3,
+      expiresAt: now.toISOString(),
+      status: 'OPEN',
+      createdAt: new Date(now.getTime() - i * 1000).toISOString(),
+      updatedAt: now.toISOString(),
+    }));
+    mockFindMany.mockResolvedValue(rows);
+    const res = await request(makeApp()).get('/group-orders');
+    expect(res.status).toBe(200);
+    expect(res.body.orders).toHaveLength(100);
+    expect(res.body.nextCursor).toBe(rows[99].id);
   });
 
   it('does not require a wallet', async () => {

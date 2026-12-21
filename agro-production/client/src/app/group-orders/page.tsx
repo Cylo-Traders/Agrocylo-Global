@@ -43,13 +43,33 @@ interface GroupOrderUpdatePayload {
   currentQuantity: number;
 }
 
+interface ListGroupOrdersResponse {
+  orders: GroupOrder[];
+  nextCursor?: string;
+}
+
 export default function GroupOrdersPage() {
   // Declared before the effect that runs it (#1084: the effect used to call
   // `fetchGroupOrders` before its declaration, which froze the first render's
   // closure). The loader aborts with the owner and the list state is derived.
+  //
+  // Issue #1555: `GET /group-orders` now paginates (cursor + limit)
+  // instead of silently capping at 100 rows. Walk every page here so
+  // the page keeps showing every open order rather than only the
+  // first 100.
   const fetchGroupOrders = useCallback(async (signal: AbortSignal) => {
     try {
-      return await api.get<GroupOrder[]>("/group-orders", { signal });
+      const all: GroupOrder[] = [];
+      let cursor: string | undefined;
+      do {
+        const path = cursor
+          ? `/group-orders?cursor=${encodeURIComponent(cursor)}`
+          : "/group-orders";
+        const page = await api.get<ListGroupOrdersResponse>(path, { signal });
+        all.push(...page.orders);
+        cursor = page.nextCursor;
+      } while (cursor);
+      return all;
     } catch (error) {
       if (signal.aborted) throw error;
       console.error("Failed to fetch group orders:", error);

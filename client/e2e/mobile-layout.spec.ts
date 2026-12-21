@@ -67,3 +67,74 @@ test("dashboard shell keeps mobile navigation accessible", async ({ page }) => {
   await expect(page.getByRole("link", { name: "Overview" })).toBeVisible();
   await expect(page.getByRole("link", { name: "Products" })).toBeVisible();
 });
+
+test("messages page uses single-pane mobile navigation without overflow", async ({ page }) => {
+  const conversationId = "11111111-1111-4111-8111-111111111111";
+  const otherAddress = "GOTHERPARTICIPANT1111111111111111111111111111111111111111";
+
+  await page.route("**/api/v1/conversations", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify([
+        {
+          id: conversationId,
+          campaignId: "22222222-2222-4222-8222-222222222222",
+          farmerAddress: FARMER_ADDRESS,
+          investorAddress: otherAddress,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-02T00:00:00.000Z",
+          isArchived: false,
+          lastMessage: {
+            id: "33333333-3333-4333-8333-333333333333",
+            conversationId,
+            senderAddress: otherAddress,
+            content: "Hello from mobile test",
+            createdAt: "2026-01-02T00:00:00.000Z",
+          },
+        },
+      ]),
+    });
+  });
+
+  await page.route(`**/api/v1/conversations/${conversationId}/messages*`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        messages: [
+          {
+            id: "33333333-3333-4333-8333-333333333333",
+            conversationId,
+            senderAddress: otherAddress,
+            content: "Hello from mobile test",
+            createdAt: "2026-01-02T00:00:00.000Z",
+          },
+        ],
+      }),
+    });
+  });
+
+  await page.goto("/");
+  await page.evaluate((address) => {
+    localStorage.setItem("walletAddress", address);
+    localStorage.setItem("walletNetwork", "Testnet");
+  }, FARMER_ADDRESS);
+
+  await page.goto("/messages");
+  await expect(page.getByRole("heading", { name: "Messages" })).toBeVisible();
+  await assertNoHorizontalOverflow(page);
+
+  await page.getByText("Hello from mobile test").first().click();
+  await expect(page.getByRole("button", { name: "Back to conversations" })).toBeVisible();
+  await assertNoHorizontalOverflow(page);
+
+  await page.getByRole("button", { name: "Back to conversations" }).click();
+  await expect(page.getByRole("heading", { name: "Messages" })).toBeVisible();
+
+  await page.goto(`/messages/${conversationId}`);
+  await expect(page.getByRole("button", { name: "Back to conversations" })).toBeVisible();
+  await assertNoHorizontalOverflow(page);
+  await page.getByRole("button", { name: "Back to conversations" }).click();
+  await expect(page.getByRole("heading", { name: "Messages" })).toBeVisible();
+});
