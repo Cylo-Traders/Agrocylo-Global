@@ -223,9 +223,13 @@ router.post(
       // Successful join: emit the versioned WS event so the live
       // progress bar on the list page updates for every connected
       // client.
+      // Issue #1598: carry targetQuantity and status so other viewers can
+      // reflect completion (and drop the join action) without a refetch.
       broadcast('group_order.updated', {
         orderId: result.order.id,
         currentQuantity: result.order.currentQuantity,
+        targetQuantity: result.order.targetQuantity,
+        status: result.order.status,
       });
 
       jsonValidated(res, JoinGroupOrderResponseSchema, 200, {

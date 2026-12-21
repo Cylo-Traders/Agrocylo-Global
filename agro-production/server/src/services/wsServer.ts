@@ -35,7 +35,9 @@ export type WsEventType =
   | 'message.typing'
   | 'conversation.blocked'
   // Issue #1257: live quantity update for the Group Orders page.
-  // Payload shape: { orderId: string; currentQuantity: number }.
+  // Payload shape: { orderId: string; currentQuantity: number;
+  //   targetQuantity: number; status: 'OPEN' | 'EXPIRED' | 'COMPLETED' }
+  // (targetQuantity/status added for #1598).
   | 'group_order.updated'
   | 'error';
 

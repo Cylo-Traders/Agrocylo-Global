@@ -38,9 +38,46 @@ interface JoinGroupOrderResponse extends GroupOrder {
   joined: boolean;
 }
 
+type GroupOrderStatus = GroupOrder["status"];
+
+/**
+ * `group_order.updated` event payload. `targetQuantity` and `status` were
+ * added for #1598; older servers send only `orderId` + `currentQuantity`, so
+ * both are optional and completion is also derived from the quantities.
+ */
 interface GroupOrderUpdatePayload {
   orderId: string;
   currentQuantity: number;
+  targetQuantity?: number;
+  status?: GroupOrderStatus;
+}
+
+const GROUP_ORDER_STATUSES: readonly GroupOrderStatus[] = ["OPEN", "EXPIRED", "COMPLETED"];
+
+function isGroupOrderStatus(value: unknown): value is GroupOrderStatus {
+  return typeof value === "string" && (GROUP_ORDER_STATUSES as readonly string[]).includes(value);
+}
+
+/**
+ * Apply a live quantity update. Issue #1598: the status has to move with the
+ * quantity, otherwise other viewers keep seeing an OPEN order (and the Join
+ * Pool button) after someone else filled it. COMPLETED and EXPIRED are
+ * terminal, so a late or out-of-order event never reopens an order.
+ */
+function applyGroupOrderUpdate(
+  order: GroupOrder,
+  update: GroupOrderUpdatePayload,
+): GroupOrder {
+  const targetQuantity =
+    typeof update.targetQuantity === "number" && update.targetQuantity > 0
+      ? update.targetQuantity
+      : order.targetQuantity;
+  let status: GroupOrderStatus = order.status;
+  if (status === "OPEN") {
+    if (isGroupOrderStatus(update.status)) status = update.status;
+    if (update.currentQuantity >= targetQuantity) status = "COMPLETED";
+  }
+  return { ...order, currentQuantity: update.currentQuantity, targetQuantity, status };
 }
 
 interface ListGroupOrdersResponse {
@@ -102,9 +139,7 @@ export default function GroupOrdersPage() {
   const applyUpdate = useCallback((update: GroupOrderUpdatePayload) => {
     setGroupOrders((prev) =>
       prev.map((order) =>
-        order.id === update.orderId
-          ? { ...order, currentQuantity: update.currentQuantity }
-          : order,
+        order.id === update.orderId ? applyGroupOrderUpdate(order, update) : order,
       ),
     );
   }, []);
@@ -120,7 +155,14 @@ export default function GroupOrdersPage() {
             typeof payload?.orderId === "string" &&
             typeof payload?.currentQuantity === "number"
           ) {
-            applyUpdate(payload);
+            applyUpdate({
+              orderId: payload.orderId,
+              currentQuantity: payload.currentQuantity,
+              ...(typeof payload.targetQuantity === "number"
+                ? { targetQuantity: payload.targetQuantity }
+                : {}),
+              ...(isGroupOrderStatus(payload.status) ? { status: payload.status } : {}),
+            });
           }
         }
       },

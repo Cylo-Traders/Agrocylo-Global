@@ -208,6 +208,45 @@ describe('POST /group-orders/:id/join (#1257)', () => {
     expect(mockBroadcast).toHaveBeenCalledWith('group_order.updated', {
       orderId: GROUP_ORDER_ID,
       currentQuantity: 4,
+      targetQuantity: openOrder.targetQuantity,
+      status: 'OPEN',
+    });
+  });
+
+  // Issue #1598: other viewers only learn about completion through the
+  // broadcast, so it must carry the flipped status with the final quantity.
+  it('broadcasts COMPLETED status when a join fills the order', async () => {
+    const nearlyFull = {
+      ...openOrder,
+      currentQuantity: openOrder.targetQuantity - 1,
+    };
+    const filled = { ...openOrder, currentQuantity: openOrder.targetQuantity };
+    const completed = { ...filled, status: 'COMPLETED' };
+    mockTransaction.mockImplementation(async (cb: unknown) => {
+      const txMock = {
+        groupOrder: {
+          findUnique: vi.fn().mockResolvedValue(nearlyFull),
+          update: vi
+            .fn()
+            .mockResolvedValueOnce(filled)
+            .mockResolvedValueOnce(completed),
+        },
+        groupOrderParticipant: { create: vi.fn().mockResolvedValue({}) },
+      };
+      return (cb as (tx: typeof txMock) => Promise<unknown>)(txMock);
+    });
+
+    const res = await request(makeApp())
+      .post(`/group-orders/${GROUP_ORDER_ID}/join`)
+      .set('x-wallet-address', WALLET);
+
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('COMPLETED');
+    expect(mockBroadcast).toHaveBeenCalledWith('group_order.updated', {
+      orderId: GROUP_ORDER_ID,
+      currentQuantity: openOrder.targetQuantity,
+      targetQuantity: openOrder.targetQuantity,
+      status: 'COMPLETED',
     });
   });
 

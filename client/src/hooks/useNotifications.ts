@@ -95,11 +95,18 @@ export function useNotifications({
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const isLoadingRef = useRef(false);
+  // Latest notification list, read by callbacks that must not capture a stale
+  // snapshot (e.g. markRead, which is memoised only on walletAddress).
+  const allRef = useRef<OrderEventNotification[]>(all);
 
   // Sync ref with state for guard checks
   useEffect(() => {
     isLoadingRef.current = isLoading;
   }, [isLoading]);
+
+  useEffect(() => {
+    allRef.current = all;
+  }, [all]);
 
   const loadNotifications = useCallback(
     async (p = 1) => {
@@ -171,12 +178,28 @@ export function useNotifications({
       if (!walletAddress || ids.length === 0) return;
       try {
         await markNotificationsRead(walletAddress, ids);
+        // Count from the current list (not a closure snapshot) so the badge
+        // drops immediately for items that were actually unread.
+        const changed = allRef.current.filter((n) => ids.includes(n.id) && !n.isRead).length;
         setAll((prev) => prev.map((n) => (ids.includes(n.id) ? { ...n, isRead: true } : n)));
-        const changed = all.filter((n) => ids.includes(n.id) && !n.isRead).length;
         setUnreadTotal((count) => Math.max(0, count - changed));
       } catch (e) {
         setError(e instanceof Error ? e.message : "Failed to mark as read");
         throw e;
+      }
+
+      // Reconcile with the authoritative unread total (covers unread items on
+      // pages that are not loaded yet and concurrent changes from elsewhere).
+      // The mutation already succeeded, so a failed refresh keeps the local value.
+      try {
+        const unread = await listNotifications(walletAddress, {
+          unreadOnly: true,
+          page: 1,
+          pageSize: 1,
+        });
+        setUnreadTotal(unread.total);
+      } catch {
+        // keep optimistic count
       }
     },
     [walletAddress],
