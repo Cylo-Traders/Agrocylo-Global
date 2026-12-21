@@ -43,7 +43,7 @@ import CountdownTimer from "@/components/orders/CountdownTimer";
 import DisputeForm from "@/components/orders/DisputeForm";
 import MilestoneEscrowProgress from "@/components/MilestoneEscrowProgress";
 import ProvenanceViewer from "@/components/ProvenanceViewer";
-import { fetchOrderProvenance } from "@/services/provenanceService";
+import { fetchOrderProvenanceWithError } from "@/services/provenanceService";
 import type { ProvenanceRecord } from "@/types/provenance";
 import { toast } from "sonner";
 
@@ -67,7 +67,13 @@ export default function OrderDetailsPage() {
   const [milestoneIndex, setMilestoneIndex] = useState<number>(-1);
   const [advancingMilestone, setAdvancingMilestone] = useState(false);
   const [provenance, setProvenance] = useState<ProvenanceRecord | null>(null);
+  const [provenanceError, setProvenanceError] = useState<unknown>(null);
   const [provenanceLoading, setProvenanceLoading] = useState(true);
+  const [provenanceAttempt, setProvenanceAttempt] = useState(0);
+  const retryProvenance = useCallback(
+    () => setProvenanceAttempt((n) => n + 1),
+    [],
+  );
 
   // Tick expiry state outside render to keep it pure.
   useEffect(() => {
@@ -112,9 +118,12 @@ export default function OrderDetailsPage() {
     if (!orderId) return;
     let cancelled = false;
     setProvenanceLoading(true);
-    void fetchOrderProvenance(orderId)
-      .then((rec) => {
-        if (!cancelled) setProvenance(rec);
+    setProvenanceError(null);
+    void fetchOrderProvenanceWithError(orderId)
+      .then(({ record, error }) => {
+        if (cancelled) return;
+        setProvenance(record);
+        setProvenanceError(error);
       })
       .finally(() => {
         if (!cancelled) setProvenanceLoading(false);
@@ -122,7 +131,7 @@ export default function OrderDetailsPage() {
     return () => {
       cancelled = true;
     };
-  }, [orderId]);
+  }, [orderId, provenanceAttempt]);
 
   // Real-time refresh when the backend's indexer reports a status change.
   useEffect(() => {
@@ -352,6 +361,8 @@ export default function OrderDetailsPage() {
           <ProvenanceViewer
             record={provenance}
             isLoading={provenanceLoading}
+            error={provenanceError}
+            onRetry={retryProvenance}
           />
         </div>
 

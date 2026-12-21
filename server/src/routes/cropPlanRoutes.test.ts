@@ -1,12 +1,21 @@
 import request from 'supertest';
+import jwt from 'jsonwebtoken';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import app from '../app.js';
 import { prisma } from '../config/database.js';
+
+const { JWT_SECRET } = vi.hoisted(() => ({ JWT_SECRET: 'test-secret-at-least-32-chars-long!!' }));
+
+vi.mock('../config/index.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../config/index.js')>();
+  return { ...actual, config: { ...actual.config, jwtSecret: JWT_SECRET } };
+});
 
 vi.mock('../config/database.js', () => ({
   prisma: {
     cropPlan: {
       create: vi.fn(),
+      findFirst: vi.fn(),
       findMany: vi.fn(),
       findUnique: vi.fn(),
       updateMany: vi.fn(),
@@ -124,7 +133,9 @@ describe('CropPlan routes (Issue #658)', () => {
     vi.mocked(prisma.cropPlan.updateMany).mockResolvedValue({ count: 1 } as any);
     vi.mocked(prisma.notification.create).mockResolvedValue({} as any);
 
-    const res = await request(app).post('/crop-plans/cp-123/reminder');
+    const res = await request(app)
+      .post('/crop-plans/cp-123/reminder')
+      .set('Authorization', sessionAs(OWNER));
 
     expect(res.status).toBe(200);
     expect(res.body.reminderTriggered).toBe(true);

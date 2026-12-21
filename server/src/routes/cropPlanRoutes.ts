@@ -3,6 +3,7 @@ import type { Request, Response, NextFunction } from 'express';
 import { prisma } from '../config/database.js';
 import { ApiError } from '../http/errors.js';
 import { requireWallet, requireAnyRole, type WalletRequest } from '../middleware/walletAuth.js';
+import { NEXT_CURSOR_HEADER, parsePageParams } from '../http/pagination.js';
 
 const router = Router();
 
@@ -138,25 +139,57 @@ router.post(
   }
 );
 
-// List farmer crop plans
-router.get('/crop-plans', async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const { farmerWallet, region } = req.query;
+// List the authenticated farmer's own crop plans (cursor-paginated).
+// Individual plans are never exposed anonymously; buyer discovery uses /crop-plans/aggregate.
+router.get(
+  '/crop-plans',
+  requireWallet,
+  async (req: WalletRequest, res: Response, next: NextFunction) => {
+    try {
+      const { farmerWallet, region } = req.query;
+      const sessionWallet = req.walletAddress as string;
 
-    const where: Record<string, unknown> = {};
-    if (farmerWallet) where.farmerWallet = String(farmerWallet);
-    if (region) where.region = String(region);
+      if (farmerWallet && String(farmerWallet) !== sessionWallet) {
+        throw new ApiError(
+          403,
+          'Forbidden',
+          'farmerWallet does not match the authenticated wallet'
+        );
+      }
 
-    const cropPlans = await prisma.cropPlan.findMany({
-      where,
-      orderBy: { expectedHarvestStart: 'asc' },
-    });
+      const { limit, cursor } = parsePageParams(req.query);
 
-    res.json(cropPlans);
-  } catch (err) {
-    next(err);
+      const where: Record<string, unknown> = { farmerWallet: sessionWallet };
+      if (region) where.region = String(region);
+
+      if (cursor) {
+        const cursorPlan = await prisma.cropPlan.findFirst({
+          where: { ...where, id: cursor },
+          select: { id: true },
+        });
+        if (!cursorPlan) {
+          throw new ApiError(400, 'Invalid Cursor', 'cursor does not match a plan in this listing');
+        }
+      }
+
+      const rows = await prisma.cropPlan.findMany({
+        where,
+        orderBy: [{ expectedHarvestStart: 'asc' }, { id: 'asc' }],
+        take: limit + 1,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      });
+
+      const cropPlans = rows.slice(0, limit);
+      if (rows.length > limit) {
+        res.setHeader(NEXT_CURSOR_HEADER, cropPlans[cropPlans.length - 1].id);
+      }
+
+      res.json(cropPlans);
+    } catch (err) {
+      next(err);
+    }
   }
-});
+);
 
 // Non-PII aggregate harvest volume view for buyers
 router.get('/crop-plans/aggregate', async (req: Request, res: Response, next: NextFunction) => {
@@ -217,7 +250,9 @@ router.get('/crop-plans/aggregate', async (req: Request, res: Response, next: Ne
 
     res.json({
       region: region || 'All Regions',
-      aggregates: Object.values(summary),
+      aggregates: Object.values(summary).filter(
+        (group) => group.planCount >= MIN_AGGREGATE_PLAN_COUNT
+      ),
     });
   } catch (err) {
     next(err);
@@ -225,56 +260,65 @@ router.get('/crop-plans/aggregate', async (req: Request, res: Response, next: Ne
 });
 
 // Trigger/check harvest reminder for a crop plan
-router.post('/crop-plans/:id/reminder', async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const { id } = req.params;
+router.post(
+  '/crop-plans/:id/reminder',
+  requireWallet,
+  async (req: WalletRequest, res: Response, next: NextFunction) => {
+    try {
+      const { id } = req.params;
 
-    const plan = await prisma.cropPlan.findUnique({ where: { id } });
-    if (!plan) {
-      throw new ApiError(404, 'Not Found', 'Crop plan not found');
-    }
+      const plan = await prisma.cropPlan.findUnique({ where: { id } });
+      if (!plan) {
+        throw new ApiError(404, 'Not Found', 'Crop plan not found');
+      }
 
-    const now = new Date();
-    const daysUntilHarvest = Math.ceil(
-      (plan.expectedHarvestStart.getTime() - now.getTime()) / (1000 * 60 * 60 * 24)
-    );
+      // Only the owning farmer may trigger their reminder; a non-owner must not be able to consume it.
+      if (plan.farmerWallet !== req.walletAddress) {
+        throw new ApiError(403, 'Forbidden', 'Only the owning farmer can trigger this reminder');
+      }
 
-    let reminderTriggered = false;
-    let reminderStatus: 'sent' | 'already-sent' | 'pending' = plan.reminderSent
-      ? 'already-sent'
-      : 'pending';
+      const now = new Date();
+      const daysUntilHarvest = Math.ceil(
+        (plan.expectedHarvestStart.getTime() - now.getTime()) / (1000 * 60 * 60 * 24)
+      );
 
-    if (daysUntilHarvest <= plan.reminderDaysBefore && !plan.reminderSent) {
-      const result = await prisma.$transaction(async (tx) => {
-        const claim = await tx.cropPlan.updateMany({
-          where: { id, reminderSent: false },
-          data: { reminderSent: true },
+      let reminderTriggered = false;
+      let reminderStatus: 'sent' | 'already-sent' | 'pending' = plan.reminderSent
+        ? 'already-sent'
+        : 'pending';
+
+      if (daysUntilHarvest <= plan.reminderDaysBefore && !plan.reminderSent) {
+        const result = await prisma.$transaction(async (tx) => {
+          const claim = await tx.cropPlan.updateMany({
+            where: { id, reminderSent: false },
+            data: { reminderSent: true },
+          });
+          if (claim.count !== 1) return false;
+
+          await tx.notification.create({
+            data: {
+              walletAddress: plan.farmerWallet,
+              message: `Reminder: Your ${plan.cropName} harvest is expected in ${daysUntilHarvest} days. Consider listing your produce or opening a campaign now!`,
+              type: 'HARVEST_REMINDER',
+            },
+          });
+          return true;
         });
-        if (claim.count !== 1) return false;
+        reminderTriggered = result;
+        reminderStatus = result ? 'sent' : 'already-sent';
+      }
 
-        await tx.notification.create({
-          data: {
-            walletAddress: plan.farmerWallet,
-            message: `Reminder: Your ${plan.cropName} harvest is expected in ${daysUntilHarvest} days. Consider listing your produce or opening a campaign now!`,
-            type: 'HARVEST_REMINDER',
-          },
-        });
-        return true;
+      res.json({
+        cropPlanId: id,
+        daysUntilHarvest,
+        reminderTriggered,
+        reminderSent: plan.reminderSent || reminderTriggered,
+        reminderStatus,
       });
-      reminderTriggered = result;
-      reminderStatus = result ? 'sent' : 'already-sent';
+    } catch (err) {
+      next(err);
     }
-
-    res.json({
-      cropPlanId: id,
-      daysUntilHarvest,
-      reminderTriggered,
-      reminderSent: plan.reminderSent || reminderTriggered,
-      reminderStatus,
-    });
-  } catch (err) {
-    next(err);
   }
-});
+);
 
 export default router;
