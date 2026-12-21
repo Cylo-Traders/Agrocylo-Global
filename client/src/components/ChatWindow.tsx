@@ -1,6 +1,17 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Button } from '@/components/ui/button';
+import { Label } from '@/components/ui/label';
+import { Textarea } from '@/components/ui/textarea';
 import { normalizeParticipantId, type Message, type User } from '../types/messaging';
 
 interface ChatWindowProps {
@@ -18,8 +29,9 @@ interface ChatWindowProps {
   onDelete: (messageId: string) => Promise<void>;
   onReact: (messageId: string, emoji: string) => void;
   onTyping: () => void;
+  onBack?: () => void;
   onBlock?: () => void;
-  onReport?: (messageId: string) => void;
+  onReport?: (messageId: string, reason: string) => Promise<void> | void;
   onMute?: () => void;
   onSearch?: (query: string) => Promise<Message[]>;
 }
@@ -41,6 +53,7 @@ export default function ChatWindow({
   onDelete,
   onReact,
   onTyping,
+  onBack,
   onBlock,
   onReport,
   onMute,
@@ -59,10 +72,16 @@ export default function ChatWindow({
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [reportingMessage, setReportingMessage] = useState<Message | null>(null);
+  const [reportReason, setReportReason] = useState('');
+  const [isSubmittingReport, setIsSubmittingReport] = useState(false);
+  const [reportError, setReportError] = useState<string | null>(null);
+  const [reportSuccess, setReportSuccess] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const searchRequestRef = useRef(0);
+  const reportSubmittingRef = useRef(false);
   const visibleMessages = [
     ...messages,
     ...(selectedSearchMessage && !messages.some((message) => message.id === selectedSearchMessage.id)
@@ -182,12 +201,64 @@ export default function ChatWindow({
   const isOwnMessage = (msg: Message) =>
     normalizeParticipantId(msg.senderId) === normalizeParticipantId(currentUserId);
 
+  const openReportDialog = (msg: Message) => {
+    setReportingMessage(msg);
+    setReportReason('');
+    setReportError(null);
+    setReportSuccess(null);
+  };
+
+  const closeReportDialog = () => {
+    if (reportSubmittingRef.current || isSubmittingReport) return;
+    setReportingMessage(null);
+    setReportReason('');
+    setReportError(null);
+  };
+
+  const handleReportSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onReport || !reportingMessage || reportSubmittingRef.current) return;
+
+    const trimmedReason = reportReason.trim();
+    if (!trimmedReason) {
+      setReportError('Please provide a reason for reporting this message.');
+      return;
+    }
+
+    reportSubmittingRef.current = true;
+    setIsSubmittingReport(true);
+    setReportError(null);
+    try {
+      await onReport(reportingMessage.id, trimmedReason);
+      setReportingMessage(null);
+      setReportReason('');
+      setReportSuccess('Message reported. Thank you for your feedback.');
+    } catch (err) {
+      setReportError(err instanceof Error ? err.message : 'Failed to report message');
+    } finally {
+      reportSubmittingRef.current = false;
+      setIsSubmittingReport(false);
+    }
+  };
+
   return (
-    <div className="flex flex-col h-full bg-gray-50">
+    <div className="flex flex-col h-full min-w-0 bg-gray-50">
       {/* Header  */}
-      <div className="px-6 py-4 bg-white border-b border-gray-200 flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <div className="relative">
+      <div className="px-3 sm:px-6 py-3 sm:py-4 bg-white border-b border-gray-200 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          {onBack && (
+            <button
+              type="button"
+              onClick={onBack}
+              aria-label="Back to conversations"
+              className="md:hidden p-2 -ml-1 rounded-lg hover:bg-gray-100 text-gray-600 shrink-0"
+            >
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
+              </svg>
+            </button>
+          )}
+          <div className="relative shrink-0">
             <div className="w-10 h-10 rounded-full bg-gradient-to-br from-green-400 to-blue-500 flex items-center justify-center text-white font-semibold">
               {otherUser?.name?.charAt(0).toUpperCase() || '?'}
             </div>
@@ -195,15 +266,15 @@ export default function ChatWindow({
               <div className="absolute bottom-0 right-0 w-2.5 h-2.5 bg-green-500 rounded-full border-2 border-white" />
             )}
           </div>
-          <div>
-            <h3 className="font-semibold text-gray-900">{otherUser?.name || 'Unknown'}</h3>
-            <p className="text-xs text-gray-500">
+          <div className="min-w-0">
+            <h3 className="font-semibold text-gray-900 truncate">{otherUser?.name || 'Unknown'}</h3>
+            <p className="text-xs text-gray-500 truncate">
               {otherUser?.isOnline ? 'Online' : otherUser?.lastSeen ? `Last seen ${new Date(otherUser.lastSeen).toLocaleDateString()}` : 'Offline'}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {/* Search */}
           <div className="relative">
             <input
@@ -221,9 +292,9 @@ export default function ChatWindow({
                 setHighlightedMessageId(null);
               }}
               onKeyDown={(e) => e.key === 'Enter' && handleSearch()}
-              className="pl-9 pr-4 py-2 bg-gray-100 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 w-48"
+              className="pl-8 sm:pl-9 pr-3 sm:pr-4 py-2 bg-gray-100 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 w-28 sm:w-48"
             />
-            <svg className="w-4 h-4 text-gray-400 absolute left-3 top-2.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <svg className="w-4 h-4 text-gray-400 absolute left-2.5 sm:left-3 top-2.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
             </svg>
           </div>
@@ -283,6 +354,24 @@ export default function ChatWindow({
               ))}
             </ul>
           )}
+        </div>
+      )}
+
+      {/* Report feedback banner */}
+      {reportSuccess && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center justify-between border-b border-green-200 bg-green-50 px-4 py-2 text-sm text-green-800"
+        >
+          <span>{reportSuccess}</span>
+          <button
+            type="button"
+            onClick={() => setReportSuccess(null)}
+            className="text-xs font-medium text-green-700 hover:text-green-900"
+          >
+            Dismiss
+          </button>
         </div>
       )}
 
@@ -417,7 +506,13 @@ export default function ChatWindow({
                       </>
                     )}
                     {onReport && (
-                      <button onClick={() => onReport(msg.id)} className="p-1 hover:bg-gray-100 rounded text-gray-500">
+                      <button
+                        type="button"
+                        onClick={() => openReportDialog(msg)}
+                        aria-label="Report message"
+                        title="Report message"
+                        className="p-1 hover:bg-gray-100 rounded text-gray-500"
+                      >
                         ⚠️
                       </button>
                     )}
@@ -460,7 +555,7 @@ export default function ChatWindow({
       </div>
 
       {/* Input Area  */}
-      <div className="px-6 py-4 bg-white border-t border-gray-200">
+      <div className="px-3 sm:px-6 py-3 sm:py-4 bg-white border-t border-gray-200">
         {sendError && <p className="mb-2 text-sm text-red-700" role="alert">{sendError}</p>}
         <div className="flex items-end gap-2">
           <div className="flex-1 relative">
@@ -487,6 +582,63 @@ export default function ChatWindow({
         </div>
         <p className="mt-2 text-xs text-gray-500">Attachments are not available yet.</p>
       </div>
+
+      <Dialog
+        open={reportingMessage !== null}
+        onOpenChange={(open) => {
+          if (!open) closeReportDialog();
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Report Message</DialogTitle>
+            <DialogDescription>
+              Tell us why you are reporting this message.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleReportSubmit} className="space-y-4">
+            {reportingMessage && (
+              <p className="rounded-md bg-gray-100 px-3 py-2 text-sm text-gray-700 line-clamp-3">
+                {reportingMessage.content}
+              </p>
+            )}
+            <div className="space-y-2">
+              <Label htmlFor="report-message-reason">Reason</Label>
+              <Textarea
+                id="report-message-reason"
+                value={reportReason}
+                onChange={(e) => setReportReason(e.target.value)}
+                placeholder="Describe the issue (e.g. spam, harassment, scam)..."
+                maxLength={1000}
+                disabled={isSubmittingReport}
+                required
+              />
+            </div>
+            {reportError && (
+              <p role="alert" className="text-sm text-red-600">
+                {reportError}
+              </p>
+            )}
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={closeReportDialog}
+                disabled={isSubmittingReport}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant="destructive"
+                disabled={isSubmittingReport || !reportReason.trim()}
+              >
+                {isSubmittingReport ? 'Submitting...' : 'Submit Report'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

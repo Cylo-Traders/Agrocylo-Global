@@ -12,6 +12,11 @@ import {
 
 const router = Router();
 
+// Wallet addresses are case-insensitive for ownership checks.
+function sameWallet(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
+}
+
 // Create new Equipment/Input/Tool listing
 router.post(
   '/equipment/listings',
@@ -100,17 +105,21 @@ router.get('/equipment/listings', async (req: Request, res: Response, next: Next
   }
 });
 
-// Rent equipment / tools with deposit
-router.post('/equipment/rent', async (req: Request, res: Response, next: NextFunction) => {
+// Rent equipment / tools with deposit. The renter is the authenticated wallet;
+// a body `renterWallet` is accepted only if it names that same wallet (#1545).
+router.post(
+  '/equipment/rent',
+  requireWallet,
+  async (req: WalletRequest, res: Response, next: NextFunction) => {
   try {
     const { listingId, renterWallet, startDate, endDate } = req.body;
+    const sessionWallet = req.walletAddress as string;
 
-    if (!listingId || !renterWallet || !startDate || !endDate) {
-      throw new ApiError(
-        400,
-        'Validation Error',
-        'listingId, renterWallet, startDate, and endDate are required'
-      );
+    if (!listingId || !startDate || !endDate) {
+      throw new ApiError(400, 'Validation Error', 'listingId, startDate, and endDate are required');
+    }
+    if (renterWallet && !sameWallet(String(renterWallet), sessionWallet)) {
+      throw new ApiError(403, 'Forbidden', 'renterWallet does not match the authenticated wallet');
     }
 
     const listing = await prisma.equipmentListing.findUnique({ where: { id: listingId } });
@@ -160,7 +169,7 @@ router.post('/equipment/rent', async (req: Request, res: Response, next: NextFun
       return tx.equipmentRental.create({
         data: {
           listingId,
-          renterWallet,
+          renterWallet: sessionWallet,
           startDate: start,
           endDate: end,
           status: 'ACTIVE',
@@ -181,50 +190,42 @@ router.post('/equipment/rent', async (req: Request, res: Response, next: NextFun
   } catch (err) {
     next(err);
   }
-});
+  }
+);
 
-// Return equipment and settle deposit refund or authorized damage forfeit
+// Return equipment and trigger deposit refund. Only the renter or the lister may
+// return a rental; only the lister may withhold the deposit (#1545).
 router.post(
   '/equipment/rentals/:id/return',
   requireWallet,
   async (req: WalletRequest, res: Response, next: NextFunction) => {
     try {
-      if (!req.walletAddress) {
-        throw new ApiError(401, 'Unauthorized', 'Missing authenticated wallet');
+      const { id } = req.params;
+      const { confirmCondition = true } = req.body;
+      const caller = req.walletAddress as string;
+
+      const rental = await prisma.equipmentRental.findUnique({
+        where: { id },
+        include: { listing: true },
+      });
+
+      if (!rental) {
+        throw new ApiError(404, 'Not Found', 'Rental record not found');
       }
 
-      const id = String(req.params.id ?? '');
-      const body = (req.body ?? {}) as Record<string, unknown>;
-      const confirmCondition =
-        body.confirmCondition === undefined ? true : (body.confirmCondition as boolean);
-      const damageReason =
-        typeof body.damageReason === 'string'
-          ? body.damageReason
-          : typeof body.reason === 'string'
-            ? body.reason
-            : undefined;
-      const headerIdempotencyKey = req.header('idempotency-key');
-      const idempotencyKey =
-        (typeof headerIdempotencyKey === 'string' && headerIdempotencyKey.trim()) ||
-        (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : undefined);
-      const txHash =
-        typeof body.txHash === 'string'
-          ? body.txHash
-          : typeof body.tx_hash === 'string'
-            ? body.tx_hash
-            : undefined;
-      const signedXdr =
-        typeof body.signedXdr === 'string'
-          ? body.signedXdr
-          : typeof body.signed_xdr === 'string'
-            ? body.signed_xdr
-            : undefined;
-      const escrowOrderId =
-        typeof body.escrowOrderId === 'string'
-          ? body.escrowOrderId
-          : typeof body.escrow_order_id === 'string'
-            ? body.escrow_order_id
-            : undefined;
+      const isRenter = sameWallet(rental.renterWallet, caller);
+      const isLister = sameWallet(rental.listing.ownerWallet, caller);
+      if (!isRenter && !isLister) {
+        throw new ApiError(403, 'Forbidden', 'Only the renter or the lister can return this rental');
+      }
+      const withholdDeposit = confirmCondition === false || confirmCondition === 'false';
+      if (withholdDeposit && !isLister) {
+        throw new ApiError(403, 'Forbidden', 'Only the lister can withhold the deposit');
+      }
+
+      if (rental.status === 'RETURNED') {
+        throw new ApiError(400, 'Already Returned', 'This rental has already been returned');
+      }
 
       const result = await returnEquipmentAndSettleDeposit({
         rentalId: id,
