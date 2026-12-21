@@ -36,6 +36,8 @@ export default function MessagesPage({ initialConversationId }: MessagesPageProp
     isLoadingConversations,
     conversationsError,
     messagesError,
+    connectionState,
+    retryConnection,
     hasMore,
     typingUsers,
     loadMore,
@@ -89,19 +91,40 @@ export default function MessagesPage({ initialConversationId }: MessagesPageProp
       {/* Sidebar - Conversation List */}
       <div
         data-testid="conversation-list-pane"
-        className={`${showThread ? 'hidden md:block' : 'block'} w-full md:w-80 md:shrink-0 min-w-0 h-full`}
+        className={`${showThread ? 'hidden md:flex' : 'flex'} flex-col w-full md:w-80 md:shrink-0 min-w-0 h-full`}
       >
-        <ConversationList
-          conversations={conversations}
-          currentUserId={currentUserId}
-          activeId={activeConversationId}
-          isLoading={isLoadingConversations}
-          error={conversationsError}
-          onRetry={() => { void refreshConversations(); }}
-          onSelect={setActiveConversationId}
-          onMute={handleMute}
-          onArchive={handleArchive}
-        />
+        {connectionState === 'failed' && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+          >
+            <span>Live message connection lost.</span>
+            <button type="button" onClick={retryConnection} className="font-semibold underline">
+              Retry
+            </button>
+          </div>
+        )}
+        {connectionState === 'reconnecting' && (
+          <div
+            role="status"
+            className="border-b border-border bg-muted px-3 py-2 text-xs text-muted-foreground"
+          >
+            Reconnecting to live messages…
+          </div>
+        )}
+        <div className="min-h-0 flex-1">
+          <ConversationList
+            conversations={conversations}
+            currentUserId={currentUserId}
+            activeId={activeConversationId}
+            isLoading={isLoadingConversations}
+            error={conversationsError}
+            onRetry={() => { void refreshConversations(); }}
+            onSelect={setActiveConversationId}
+            onMute={handleMute}
+            onArchive={handleArchive}
+          />
+        </div>
       </div>
 
       {/* Main Chat Area */}

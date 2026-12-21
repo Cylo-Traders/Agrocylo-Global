@@ -15,6 +15,7 @@ import {
   markAsRead,
   searchMessages,
   sendTypingIndicator,
+  type MessagingConnectionState,
 } from '../services/messagingService';
 
 export function useMessaging(conversationId?: string) {
@@ -28,6 +29,11 @@ export function useMessaging(conversationId?: string) {
   const [typingUsers, setTypingUsers] = useState<Set<string>>(new Set());
   const [conversationsError, setConversationsError] = useState<string | null>(null);
   const [messagesError, setMessagesError] = useState<string | null>(null);
+  const [connectionState, setConnectionState] = useState<MessagingConnectionState>(() =>
+    typeof messagingSocket.getConnectionState === 'function'
+      ? messagingSocket.getConnectionState()
+      : 'disconnected',
+  );
   const cursorRef = useRef<string | undefined>(undefined);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const isLoadingRef = useRef(false);
@@ -93,10 +99,22 @@ export function useMessaging(conversationId?: string) {
       if (authenticated && address && token) messagingSocket.connect(token);
       else messagingSocket.disconnect();
     };
+    const unsubscribeState = messagingSocket.on('connection.state', (state) => {
+      if (
+        state === 'disconnected' ||
+        state === 'connecting' ||
+        state === 'connected' ||
+        state === 'reconnecting' ||
+        state === 'failed'
+      ) {
+        setConnectionState(state);
+      }
+    });
     syncSocket();
     window.addEventListener(AUTH_TOKEN_CHANGED_EVENT, syncSocket);
     return () => {
       window.removeEventListener(AUTH_TOKEN_CHANGED_EVENT, syncSocket);
+      unsubscribeState();
       messagingSocket.disconnect();
     };
   }, [address, authenticated]);
@@ -170,6 +188,17 @@ export function useMessaging(conversationId?: string) {
       }
     }
   }, []);
+
+  // Resynchronize conversations and the open thread after the socket recovers
+  // from a dropped connection so messages missed while offline are fetched.
+  useEffect(() => {
+    if (!authenticated || !address) return;
+    return messagingSocket.on('reconnected', () => {
+      void loadConversations();
+      const activeId = activeConversationIdRef.current;
+      if (activeId) void loadMessages(activeId);
+    });
+  }, [address, authenticated, loadConversations, loadMessages]);
 
   // Conversation-scoped history + subscriptions
   // Resets only when conversation identity changes; stable while loading toggles
@@ -337,6 +366,12 @@ export function useMessaging(conversationId?: string) {
     };
   }, []);
 
+  const retryConnection = useCallback(() => {
+    if (typeof messagingSocket.retry === 'function') {
+      messagingSocket.retry();
+    }
+  }, []);
+
   // Current Conversation 
 
   const currentConversation = conversations.find(c => c.id === conversationId);
@@ -352,6 +387,8 @@ export function useMessaging(conversationId?: string) {
     error: messagesError ?? conversationsError,
     conversationsError,
     messagesError,
+    connectionState,
+    retryConnection,
     loadMore,
     sendMessage: handleSend,
     editMessage: handleEdit,
