@@ -192,7 +192,14 @@ fn test_invariant_fund_conservation_full_lifecycle() {
     assert_eq!(c.tranche_released, 3_000); // 30% of 10_000
 
     // Mark harvest → releases additional 40% (total 70%)
-    h.client.mark_harvest(&h.farmer, &h.attester, &id);
+    h.client.mark_harvest(
+        &h.farmer,
+        &h.attester,
+        &id,
+        &soroban_sdk::String::from_str(&h.env, "Maize"),
+        &500,
+        &soroban_sdk::String::from_str(&h.env, "kg"),
+    );
     assert_fund_conservation(&h, id);
     let c = h.client.get_campaign(&id);
     assert_eq!(c.tranche_released, 7_000); // 70% of 10_000
@@ -271,7 +278,14 @@ fn test_invariant_no_double_claim_returns() {
         .create_campaign(&h.farmer, &h.token_id, &10_000, &deadline);
     h.client.invest(&h.investors[0], &id, &10_000);
     h.client.start_production(&h.farmer, &id);
-    h.client.mark_harvest(&h.farmer, &h.attester, &id);
+    h.client.mark_harvest(
+        &h.farmer,
+        &h.attester,
+        &id,
+        &soroban_sdk::String::from_str(&h.env, "Maize"),
+        &500,
+        &soroban_sdk::String::from_str(&h.env, "kg"),
+    );
     h.client.settle(&h.farmer, &id);
 
     // First claim: should succeed
@@ -343,7 +357,14 @@ fn test_invariant_no_double_claim_proptest() {
                 h.client.invest(&h.investors[i], &id, &10_000);
             }
             h.client.start_production(&h.farmer, &id);
-            h.client.mark_harvest(&h.farmer, &h.attester, &id);
+            h.client.mark_harvest(
+                &h.farmer,
+                &h.attester,
+                &id,
+                &soroban_sdk::String::from_str(&h.env, "Maize"),
+                &500,
+                &soroban_sdk::String::from_str(&h.env, "kg"),
+            );
             h.client.settle(&h.farmer, &id);
 
             for i in 0..num_investors {
@@ -376,7 +397,14 @@ fn test_invariant_terminal_settled_no_transition() {
         .create_campaign(&h.farmer, &h.token_id, &10_000, &deadline);
     h.client.invest(&h.investors[0], &id, &10_000);
     h.client.start_production(&h.farmer, &id);
-    h.client.mark_harvest(&h.farmer, &h.attester, &id);
+    h.client.mark_harvest(
+        &h.farmer,
+        &h.attester,
+        &id,
+        &soroban_sdk::String::from_str(&h.env, "Maize"),
+        &500,
+        &soroban_sdk::String::from_str(&h.env, "kg"),
+    );
     h.client.settle(&h.farmer, &id);
 
     assert_terminal_state_immutable(&h, id, &CampaignStatus::Settled);
@@ -479,7 +507,14 @@ fn test_invariant_terminal_state_lock_proptest() {
 
             let terminal_status = if path == 0 {
                 h.client.start_production(&h.farmer, &id);
-                h.client.mark_harvest(&h.farmer, &h.attester, &id);
+                h.client.mark_harvest(
+                    &h.farmer,
+                    &h.attester,
+                    &id,
+                    &soroban_sdk::String::from_str(&h.env, "Maize"),
+                    &500,
+                    &soroban_sdk::String::from_str(&h.env, "kg"),
+                );
                 h.client.settle(&h.farmer, &id);
                 CampaignStatus::Settled
             } else {
@@ -522,7 +557,14 @@ fn test_invariant_fee_only_via_fee_collector_on_confirm() {
         .create_campaign(&h.farmer, &h.token_id, &target, &deadline);
     h.client.invest(&h.investors[0], &id, &10_000);
     h.client.start_production(&h.farmer, &id);
-    h.client.mark_harvest(&h.farmer, &h.attester, &id);
+    h.client.mark_harvest(
+        &h.farmer,
+        &h.attester,
+        &id,
+        &soroban_sdk::String::from_str(&h.env, "Maize"),
+        &500,
+        &soroban_sdk::String::from_str(&h.env, "kg"),
+    );
 
     // Create buyer and fund
     let buyer = Address::generate(&h.env);
@@ -563,7 +605,14 @@ fn test_invariant_fee_not_collected_on_cancel() {
         .create_campaign(&h.farmer, &h.token_id, &target, &deadline);
     h.client.invest(&h.investors[0], &id, &10_000);
     h.client.start_production(&h.farmer, &id);
-    h.client.mark_harvest(&h.farmer, &h.attester, &id);
+    h.client.mark_harvest(
+        &h.farmer,
+        &h.attester,
+        &id,
+        &soroban_sdk::String::from_str(&h.env, "Maize"),
+        &500,
+        &soroban_sdk::String::from_str(&h.env, "kg"),
+    );
 
     let buyer = Address::generate(&h.env);
     StellarAssetClient::new(&h.env, &h.token_id).mint(&buyer, &1_000);
@@ -602,7 +651,14 @@ fn test_invariant_fee_collector_balance_never_decreases() {
         .create_campaign(&h.farmer, &h.token_id, &10_000, &deadline);
     h.client.invest(&h.investors[0], &id, &10_000);
     h.client.start_production(&h.farmer, &id);
-    h.client.mark_harvest(&h.farmer, &h.attester, &id);
+    h.client.mark_harvest(
+        &h.farmer,
+        &h.attester,
+        &id,
+        &soroban_sdk::String::from_str(&h.env, "Maize"),
+        &500,
+        &soroban_sdk::String::from_str(&h.env, "kg"),
+    );
 
     let initial_fee_collector_balance = token_balance(&h, &h.fee_collector);
 
@@ -643,7 +699,14 @@ fn test_invariant_fee_accounting_proptest() {
             StellarAssetClient::new(&h.env, &h.token_id).mint(&h.investors[0], &target);
             h.client.invest(&h.investors[0], &id, &target);
             h.client.start_production(&h.farmer, &id);
-            h.client.mark_harvest(&h.farmer, &h.attester, &id);
+            h.client.mark_harvest(
+                &h.farmer,
+                &h.attester,
+                &id,
+                &soroban_sdk::String::from_str(&h.env, "Maize"),
+                &500,
+                &soroban_sdk::String::from_str(&h.env, "kg"),
+            );
 
             let buyer = Address::generate(&h.env);
             StellarAssetClient::new(&h.env, &h.token_id).mint(&buyer, &order_amount);
@@ -686,7 +749,14 @@ fn test_regression_double_claim_caught() {
     h.client.invest(&h.investors[0], &id, &6_000);
     h.client.invest(&h.investors[1], &id, &4_000);
     h.client.start_production(&h.farmer, &id);
-    h.client.mark_harvest(&h.farmer, &h.attester, &id);
+    h.client.mark_harvest(
+        &h.farmer,
+        &h.attester,
+        &id,
+        &soroban_sdk::String::from_str(&h.env, "Maize"),
+        &500,
+        &soroban_sdk::String::from_str(&h.env, "kg"),
+    );
     h.client.settle(&h.farmer, &id);
 
     let balance_before = token_balance(&h, &h.investors[0]);
@@ -736,7 +806,14 @@ fn test_regression_tranche_cap_caught() {
     StellarAssetClient::new(&h.env, &h.token_id).mint(&h.investors[0], &target);
     h.client.invest(&h.investors[0], &id, &target);
     h.client.start_production(&h.farmer, &id);
-    h.client.mark_harvest(&h.farmer, &h.attester, &id);
+    h.client.mark_harvest(
+        &h.farmer,
+        &h.attester,
+        &id,
+        &soroban_sdk::String::from_str(&h.env, "Maize"),
+        &500,
+        &soroban_sdk::String::from_str(&h.env, "kg"),
+    );
 
     let c = h.client.get_campaign(&id);
 

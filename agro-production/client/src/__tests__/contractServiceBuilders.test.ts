@@ -66,11 +66,11 @@ describe("contractService builders — XDR contents", () => {
     expect(args[1]).toBe(42n);
   });
 
-  it("buildMarkHarvest encodes the attester co-signer", async () => {
-    await builders.buildMarkHarvest(FARMER, ATTESTER, "7");
+  it("buildMarkHarvest encodes the attester co-signer and harvest provenance", async () => {
+    await builders.buildMarkHarvest(FARMER, ATTESTER, "7", "Maize", 2500n, "kg");
     const { method, args } = invocation();
     expect(method).toBe("mark_harvest");
-    expect(args).toEqual([FARMER, ATTESTER, 7n]);
+    expect(args).toEqual([FARMER, ATTESTER, 7n, "Maize", 2500n, "kg"]);
   });
 
   it("buildAdvanceMilestone encodes advance_milestone(caller, attester, campaign_id)", async () => {
@@ -156,7 +156,7 @@ describe("contractService builders — XDR contents", () => {
   it("integration: the full farmer lifecycle builds in sequence", async () => {
     const steps = [
       () => builders.buildStartProduction(FARMER, "1"),
-      () => builders.buildMarkHarvest(FARMER, ATTESTER, "1"),
+      () => builders.buildMarkHarvest(FARMER, ATTESTER, "1", "Maize", 1200n, "kg"),
       () => builders.buildSettle(FARMER, "1"),
     ];
     for (const step of steps) {
