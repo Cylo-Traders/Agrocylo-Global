@@ -3,6 +3,7 @@ import type { Request, Response, NextFunction } from 'express';
 import { prisma } from '../config/database.js';
 import { ApiError } from '../http/errors.js';
 import { requireWallet, requireAnyRole, type WalletRequest } from '../middleware/walletAuth.js';
+import { NEXT_CURSOR_HEADER, parsePageParams } from '../http/pagination.js';
 import {
   DEPOSIT_STATUS,
   getRentalDepositSettlements,
@@ -120,7 +121,8 @@ router.get('/equipment/listings', async (req: Request, res: Response, next: Next
 
     const listings = rows.slice(0, limit);
     if (rows.length > limit) {
-      res.setHeader(NEXT_CURSOR_HEADER, listings[listings.length - 1].id);
+      const lastListing = listings[listings.length - 1];
+      if (lastListing) res.setHeader(NEXT_CURSOR_HEADER, lastListing.id);
     }
 
     res.json(listings);
@@ -224,8 +226,39 @@ router.post(
   requireWallet,
   async (req: WalletRequest, res: Response, next: NextFunction) => {
     try {
-      const { id } = req.params;
-      const { confirmCondition = true } = req.body;
+      const id = String(req.params.id ?? '');
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      // Validated as a boolean by returnEquipmentAndSettleDeposit.
+      const confirmCondition: unknown =
+        body.confirmCondition === undefined ? true : body.confirmCondition;
+      const damageReason =
+        typeof body.damageReason === 'string'
+          ? body.damageReason
+          : typeof body.reason === 'string'
+            ? body.reason
+            : undefined;
+      const headerIdempotencyKey = req.header('idempotency-key');
+      const idempotencyKey =
+        (typeof headerIdempotencyKey === 'string' && headerIdempotencyKey.trim()) ||
+        (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : undefined);
+      const txHash =
+        typeof body.txHash === 'string'
+          ? body.txHash
+          : typeof body.tx_hash === 'string'
+            ? body.tx_hash
+            : undefined;
+      const signedXdr =
+        typeof body.signedXdr === 'string'
+          ? body.signedXdr
+          : typeof body.signed_xdr === 'string'
+            ? body.signed_xdr
+            : undefined;
+      const escrowOrderId =
+        typeof body.escrowOrderId === 'string'
+          ? body.escrowOrderId
+          : typeof body.escrow_order_id === 'string'
+            ? body.escrow_order_id
+            : undefined;
       const caller = req.walletAddress as string;
 
       const rental = await prisma.equipmentRental.findUnique({
@@ -253,9 +286,9 @@ router.post(
 
       const result = await returnEquipmentAndSettleDeposit({
         rentalId: id,
-        callerWallet: req.walletAddress,
+        callerWallet: caller,
         callerRole: req.walletRole,
-        confirmCondition,
+        confirmCondition: confirmCondition as boolean,
         damageReason,
         idempotencyKey,
         txHash,
@@ -271,6 +304,75 @@ router.post(
         message: result.message,
         ...(result.error ? { error: result.error } : {}),
       });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// Private rental view for the authenticated wallet (#1597). Public listing
+// pages only carry active rental windows (startDate/endDate) so renter
+// identities never leak; the renter and the lister read rental ids, status and
+// deposit state here instead, along with whether they may confirm the return.
+const RENTAL_STATUSES = ['ACTIVE', 'RETURNED'] as const;
+
+router.get(
+  '/equipment/rentals',
+  requireWallet,
+  async (req: WalletRequest, res: Response, next: NextFunction) => {
+    try {
+      const caller = req.walletAddress;
+      if (!caller) {
+        throw new ApiError(401, 'Unauthorized', 'Missing authenticated wallet');
+      }
+
+      const { status, listingId } = req.query;
+      if (
+        status !== undefined &&
+        !(RENTAL_STATUSES as readonly string[]).includes(String(status))
+      ) {
+        throw new ApiError(400, 'Validation Error', 'status must be ACTIVE or RETURNED');
+      }
+
+      const rentals = await prisma.equipmentRental.findMany({
+        where: {
+          OR: [
+            { renterWallet: { equals: caller, mode: 'insensitive' } },
+            { listing: { ownerWallet: { equals: caller, mode: 'insensitive' } } },
+          ],
+          ...(status !== undefined ? { status: String(status) } : {}),
+          ...(listingId !== undefined ? { listingId: String(listingId) } : {}),
+        },
+        orderBy: [{ startDate: 'desc' }, { id: 'desc' }],
+        take: 100,
+        select: {
+          id: true,
+          listingId: true,
+          renterWallet: true,
+          startDate: true,
+          endDate: true,
+          status: true,
+          depositAmount: true,
+          depositStatus: true,
+          depositRefunded: true,
+          listing: { select: { ownerWallet: true, title: true, currency: true } },
+        },
+      });
+
+      res.json(
+        rentals.map(({ listing, ...rental }) => {
+          const isLister = sameWallet(listing.ownerWallet, caller);
+          return {
+            ...rental,
+            listingTitle: listing.title,
+            currency: listing.currency,
+            role: isLister ? 'LISTER' : 'RENTER',
+            // Returns are confirmed by the lister, who settles the deposit
+            // (see returnEquipmentAndSettleDeposit).
+            canReturn: isLister && rental.status === 'ACTIVE',
+          };
+        })
+      );
     } catch (err) {
       next(err);
     }
