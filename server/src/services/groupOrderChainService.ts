@@ -128,7 +128,7 @@ async function lookupIndexedOrdersForTx(
     const matchIdx = indexed.findIndex(
       (order, idx) =>
         !usedIndices.has(idx) &&
-        order.buyerAddress.toLowerCase() === contribution.buyerWallet.toLowerCase()
+        order.buyerAddress?.toLowerCase() === contribution.buyerWallet.toLowerCase()
     );
     const matched = matchIdx >= 0 ? indexed[matchIdx] : undefined;
     if (matched) {
