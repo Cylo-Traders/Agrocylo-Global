@@ -952,15 +952,40 @@ fn voter_weight(env: &Env, voter: &Address) -> u64 {
         .unwrap_or(0)
 }
 
-/// Issue #1247 / Issue #1568: O(1) check whether any proposal is currently
-/// accepting votes. The counter is incremented when a proposal enters the
-/// Voting state and decremented when it leaves (queued, rejected, or cancelled).
+/// Issue #1247 / Issue #1568 / Issue #1630: O(1) check whether any proposal can
+/// still accept votes. The counter is incremented when a proposal enters the
+/// Voting state and decremented when `queue` moves it out (queued or
+/// rejected), but an expired proposal stays in `Voting` until someone queues
+/// it. To keep voter weights from being locked indefinitely by such a
+/// proposal, a nonzero counter only locks while the voting window is open.
+/// `voting_period_secs` is fixed for every proposal, so the newest proposal
+/// always has the latest `voting_ends_at`: once it has expired (or left
+/// `Voting`), every earlier proposal has expired too. `vote` accepts votes up
+/// to and including `voting_ends_at`, so the lock mirrors that boundary.
 fn any_proposal_accepting_votes(env: &Env) -> bool {
-    env.storage()
+    let active: u64 = env
+        .storage()
         .instance()
         .get::<_, u64>(&DataKey::ActiveVotingCount)
-        .unwrap_or(0)
-        > 0
+        .unwrap_or(0);
+    if active == 0 {
+        return false;
+    }
+    let latest_id: u64 = env
+        .storage()
+        .instance()
+        .get(&DataKey::ProposalCount)
+        .unwrap_or(0);
+    match env
+        .storage()
+        .persistent()
+        .get::<_, Proposal>(&DataKey::Proposal(latest_id))
+    {
+        Some(p) => {
+            p.status == ProposalStatus::Voting && env.ledger().timestamp() <= p.voting_ends_at
+        }
+        None => false,
+    }
 }
 
 fn increment_active_voting(env: &Env) {

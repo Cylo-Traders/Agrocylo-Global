@@ -877,3 +877,62 @@ fn test_list_proposals_rejects_start_zero_and_bad_limits() {
         assert_eq!(err, GovernanceError::InvalidConfig);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Issue #1630: an expired, unqueued proposal must not lock voter weights
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_expired_unqueued_proposal_releases_weight_lock_then_queues_once() {
+    let t = setup();
+    let gov_id = t.gov.address.clone();
+    let args = set_fee_config_args(&t.env, &gov_id, &Address::generate(&t.env), 500);
+    let name = Symbol::new(&t.env, "set_fee_config");
+    let pid = t.gov.propose(&t.voter1, &t.escrow.address, &name, &args);
+    t.gov.vote(&t.voter1, &pid, &true);
+    t.gov.vote(&t.voter2, &pid, &true);
+
+    // Still locked while voting is open.
+    let err = t
+        .gov
+        .try_set_voter_weight(&t.admin, &t.voter3, &20)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, GovernanceError::VoterWeightLocked);
+
+    // Voting closes and nobody queues the proposal: weights unlock anyway.
+    advance_time(&t.env, VOTING_PERIOD + 1);
+    assert_eq!(active_voting_count(&t), 1);
+    t.gov.set_voter_weight(&t.admin, &t.voter3, &20);
+    assert_eq!(t.gov.get_voter_weight(&t.voter3), 20);
+
+    // The weight change does not alter the recorded tally, and the late
+    // queue attempt still succeeds exactly once.
+    assert_eq!(t.gov.get_proposal(&pid).votes_for, 110);
+    t.gov.queue(&t.voter1, &pid);
+    assert_eq!(t.gov.get_proposal(&pid).status, ProposalStatus::Queued);
+    assert_eq!(active_voting_count(&t), 0);
+    let err = t.gov.try_queue(&t.voter1, &pid).unwrap_err().unwrap();
+    assert_eq!(err, GovernanceError::AlreadyQueued);
+    assert_eq!(active_voting_count(&t), 0);
+}
+
+#[test]
+fn test_expired_unqueued_proposal_without_quorum_is_rejected_once() {
+    let t = setup();
+    let gov_id = t.gov.address.clone();
+    let args = set_fee_config_args(&t.env, &gov_id, &Address::generate(&t.env), 500);
+    let name = Symbol::new(&t.env, "set_fee_config");
+    let pid = t.gov.propose(&t.voter1, &t.escrow.address, &name, &args);
+    t.gov.vote(&t.voter3, &pid, &true); // weight 10, below quorum
+
+    advance_time(&t.env, VOTING_PERIOD + 1);
+    t.gov.set_voter_weight(&t.admin, &t.voter3, &0);
+
+    t.gov.queue(&t.voter1, &pid);
+    assert_eq!(t.gov.get_proposal(&pid).status, ProposalStatus::Rejected);
+    assert_eq!(active_voting_count(&t), 0);
+    let err = t.gov.try_queue(&t.voter1, &pid).unwrap_err().unwrap();
+    assert_eq!(err, GovernanceError::AlreadyQueued);
+    assert_eq!(active_voting_count(&t), 0);
+}
