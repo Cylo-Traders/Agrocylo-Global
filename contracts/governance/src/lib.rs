@@ -156,6 +156,10 @@ pub enum DataKey {
     SchemaVersion,
     /// Set of approved target contract addresses for cross-contract proposals (Issue #1566).
     ApprovedTargets,
+    /// Number of proposals currently in `Voting` that have not been queued or
+    /// rejected yet (Issue #1568 / #1629). Appended last so existing variants
+    /// keep their encoding; an absent entry on deployed state reads as 0.
+    ActiveVotingCount,
 }
 
 /// Current on-chain storage layout version. Bump when a stored `#[contracttype]`

@@ -8,7 +8,8 @@ use soroban_sdk::{
 use production_escrow_v2::{ProductionEscrowContract, ProductionEscrowContractClient};
 
 use crate::{
-    GovernanceContract, GovernanceContractClient, GovernanceError, ProposalKind, ProposalStatus,
+    DataKey, GovernanceContract, GovernanceContractClient, GovernanceError, ProposalKind,
+    ProposalStatus,
 };
 
 const VOTING_PERIOD: u64 = 7 * 24 * 60 * 60; // 7 days
@@ -64,6 +65,8 @@ fn setup() -> TestEnv<'static> {
     // for the parameters it governs, so set_fee_config's admin_caller check
     // passes when governance invokes it on the escrow's behalf.
     escrow.initialize(&gov_id, &tokens, &fee_collector, &300);
+    // Cross-contract proposals are only accepted for approved targets (#1566).
+    gov.set_approved_targets(&admin, &vec![&env, escrow_id.clone()]);
 
     let gov: GovernanceContractClient<'static> = unsafe { std::mem::transmute(gov) };
     let escrow: ProductionEscrowContractClient<'static> = unsafe { std::mem::transmute(escrow) };
@@ -756,4 +759,50 @@ fn test_reassignment_cannot_inflate_active_proposal_tally() {
     assert_eq!(p.votes_for, 100);
     assert_eq!(gov.get_voter_weight(&a), 100);
     assert_eq!(gov.get_voter_weight(&b), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1629: ActiveVotingCount follows the proposal lifecycle
+// ---------------------------------------------------------------------------
+
+fn active_voting_count(t: &TestEnv<'_>) -> u64 {
+    t.env.as_contract(&t.gov.address, || {
+        t.env
+            .storage()
+            .instance()
+            .get::<_, u64>(&DataKey::ActiveVotingCount)
+            .unwrap_or(0)
+    })
+}
+
+#[test]
+fn test_active_voting_count_follows_proposal_lifecycle() {
+    let t = setup();
+    let gov_id = t.gov.address.clone();
+    let args = set_fee_config_args(&t.env, &gov_id, &Address::generate(&t.env), 500);
+    let name = Symbol::new(&t.env, "set_fee_config");
+    assert_eq!(active_voting_count(&t), 0);
+
+    // Each new proposal increments the counter.
+    let passing = t.gov.propose(&t.voter1, &t.escrow.address, &name, &args);
+    assert_eq!(active_voting_count(&t), 1);
+    let failing = t.gov.propose(&t.voter1, &t.escrow.address, &name, &args);
+    assert_eq!(active_voting_count(&t), 2);
+
+    t.gov.vote(&t.voter1, &passing, &true);
+    t.gov.vote(&t.voter2, &passing, &true);
+    advance_time(&t.env, VOTING_PERIOD + 1);
+
+    // Queuing a proposal that met quorum decrements the counter.
+    t.gov.queue(&t.voter1, &passing);
+    assert_eq!(t.gov.get_proposal(&passing).status, ProposalStatus::Queued);
+    assert_eq!(active_voting_count(&t), 1);
+
+    // Rejecting a proposal without votes decrements it too.
+    t.gov.queue(&t.voter1, &failing);
+    assert_eq!(
+        t.gov.get_proposal(&failing).status,
+        ProposalStatus::Rejected
+    );
+    assert_eq!(active_voting_count(&t), 0);
 }
