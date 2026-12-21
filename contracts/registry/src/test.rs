@@ -666,3 +666,118 @@ fn test_batch_to_order_provenance_links_bounded_and_paginated() {
     let paged = client.get_batch_history_page(&999, &45, &10);
     assert_eq!(paged.len(), 5);
 }
+
+// ── Emergency pause policy for reputation and provenance writes (Issue #1526) ──
+
+#[test]
+fn test_paused_blocks_record_order_outcome_and_unpause_restores_it() {
+    let (_env, client, admin, escrow_contract, _, _, farmer_one, _) = setup_test();
+
+    client.pause(&admin);
+    assert!(client.is_paused());
+
+    let paused_err = client
+        .try_record_order_outcome(&escrow_contract, &farmer_one, &None)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(paused_err, RegistryError::ContractPaused);
+
+    let rep_while_paused = client.get_reputation(&farmer_one);
+    assert_eq!(rep_while_paused.completed_orders, 0);
+    assert_eq!(rep_while_paused.disputed_orders, 0);
+    assert_eq!(rep_while_paused.score, 0);
+
+    client.unpause(&admin);
+    assert!(!client.is_paused());
+
+    let rep_after = client.record_order_outcome(&escrow_contract, &farmer_one, &None);
+    assert_eq!(rep_after.completed_orders, 1);
+    assert_eq!(rep_after.score, 10);
+}
+
+#[test]
+fn test_paused_blocks_mint_batch_and_leaves_storage_unchanged() {
+    let (env, client, admin, _, production_contract, _, farmer_one, _) = setup_test();
+    client.register_farmer(&farmer_one);
+    client.register_campaign(&production_contract, &1, &farmer_one, &None);
+
+    client.pause(&admin);
+    let paused_err = client
+        .try_mint_batch(
+            &production_contract,
+            &1,
+            &farmer_one,
+            &String::from_str(&env, "Maize"),
+            &100,
+            &250,
+        )
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(paused_err, RegistryError::ContractPaused);
+    assert!(client.get_batch(&1).is_none());
+
+    client.unpause(&admin);
+    let batch_id = client.mint_batch(
+        &production_contract,
+        &1,
+        &farmer_one,
+        &String::from_str(&env, "Maize"),
+        &100,
+        &250,
+    );
+    let batch = client.get_batch(&batch_id).unwrap();
+    assert_eq!(batch.farmer, farmer_one);
+    assert_eq!(batch.quantity, 250);
+}
+
+#[test]
+fn test_paused_blocks_link_batch_to_order_and_read_queries_still_work() {
+    let (env, client, admin, _, production_contract, _, farmer_one, _) = setup_test();
+    client.register_farmer(&farmer_one);
+    client.register_campaign(&production_contract, &1, &farmer_one, &None);
+    let batch_id = client.mint_batch(
+        &production_contract,
+        &1,
+        &farmer_one,
+        &String::from_str(&env, "Wheat"),
+        &100,
+        &500,
+    );
+
+    client.pause(&admin);
+    let paused_err = client
+        .try_link_batch_to_order(&production_contract, &batch_id, &42)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(paused_err, RegistryError::ContractPaused);
+
+    // Read-only queries remain available while paused and reflect no new link.
+    assert!(client.get_batch(&batch_id).is_some());
+    assert_eq!(client.get_batch_history(&42).len(), 0);
+    assert_eq!(client.get_batch_orders(&batch_id, &0, &10).len(), 0);
+
+    client.unpause(&admin);
+    client.link_batch_to_order(&production_contract, &batch_id, &42);
+    let history = client.get_batch_history(&42);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history.get(0).unwrap().batch_id, batch_id);
+}
+
+#[test]
+fn test_paused_blocks_register_campaign_and_unpause_restores_it() {
+    let (_env, client, admin, _, production_contract, _, farmer_one, _) = setup_test();
+    client.register_farmer(&farmer_one);
+
+    client.pause(&admin);
+    let paused_err = client
+        .try_register_campaign(&production_contract, &1, &farmer_one, &None)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(paused_err, RegistryError::ContractPaused);
+    assert!(client.get_campaign(&1).is_none());
+
+    client.unpause(&admin);
+    client.register_campaign(&production_contract, &1, &farmer_one, &None);
+    let campaign = client.get_campaign(&1).unwrap();
+    assert_eq!(campaign.farmer, farmer_one);
+}
