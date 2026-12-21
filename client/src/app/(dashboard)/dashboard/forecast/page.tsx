@@ -8,7 +8,7 @@ import { StatCard } from "@/components/shared/stat-card";
 import { PageHeader } from "@/components/shared/page-header";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useMyProducts } from "@/hooks/queries/useProducts";
-import { buildForecastDashboard } from "@/services/forecastService";
+import { buildForecastDashboard, type PriceIndexPoint } from "@/services/forecastService";
 
 const PriceForecastChart = dynamic(
   () =>
@@ -52,8 +52,24 @@ export default function ForecastDashboardPage() {
     });
   }, [primary]);
 
-  const hasObservedHistory = dashboard.priceIndex.some((p) => typeof p.price === "number" && p.price > 0);
-  const hasObservedYield = dashboard.yieldEstimates.length > 0;
+  const observedPriceSeries = dashboard.priceIndex.filter(
+    (p): p is PriceIndexPoint & { price: number } =>
+      typeof p.price === "number" && Number.isFinite(p.price) && p.price > 0,
+  );
+  const latestPrice = observedPriceSeries.length
+    ? observedPriceSeries[observedPriceSeries.length - 1]!.price
+    : null;
+  const nextForecast = dashboard.priceIndex.find(
+    (p) => p.price == null && p.forecast != null && Number.isFinite(p.forecast),
+  )?.forecast ?? null;
+  const observedYields = dashboard.yieldEstimates.filter(
+    (y) => Number.isFinite(y.estimated) && y.estimated > 0,
+  );
+  const avgYield = observedYields.length
+    ? observedYields.reduce((sum, y) => sum + y.estimated, 0) / observedYields.length
+    : null;
+  const hasObservedHistory = observedPriceSeries.length > 0;
+  const hasObservedYield = observedYields.length > 0;
 
   return (
     <div className="space-y-8">
@@ -78,7 +94,7 @@ export default function ForecastDashboardPage() {
           />
           <StatCard
             label="Observed price index"
-            value={latestPrice ? latestPrice.toFixed(2) : "—"}
+            value={latestPrice != null ? latestPrice.toFixed(2) : "—"}
             icon={TrendingUp}
             change={
               nextForecast != null
@@ -88,7 +104,7 @@ export default function ForecastDashboardPage() {
           />
           <StatCard
             label="Avg observed yield"
-            value={avgYield ? avgYield.toFixed(1) : "—"}
+            value={avgYield != null ? avgYield.toFixed(1) : "—"}
             icon={Leaf}
             change={hasObservedYield ? "From observed records" : "No observed yield records"}
           />
