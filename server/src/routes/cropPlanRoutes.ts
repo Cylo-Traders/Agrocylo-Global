@@ -6,6 +6,52 @@ import { requireWallet, requireAnyRole, type WalletRequest } from '../middleware
 
 const router = Router();
 
+const MAX_REMINDER_DAYS = 365;
+const MIN_YEAR = 1970;
+const MAX_YEAR = 2100;
+
+// Accepts a finite positive number or a plain decimal string. Rejects partial
+// strings such as "12kg", which parseFloat would silently truncate (#1551).
+function parseExpectedVolume(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  const text = typeof value === 'number' ? String(value) : String(value).trim();
+  if (typeof value !== 'number' && !/^\d+(\.\d+)?$/.test(text)) {
+    throw new ApiError(400, 'Validation Error', 'expectedVolume must be a positive number');
+  }
+  const n = Number(text);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new ApiError(400, 'Validation Error', 'expectedVolume must be a positive number');
+  }
+  return n;
+}
+
+function parseReminderDays(value: unknown): number {
+  const n = typeof value === 'number' ? value : /^\d+$/.test(String(value)) ? Number(value) : NaN;
+  if (!Number.isInteger(n) || n < 0 || n > MAX_REMINDER_DAYS) {
+    throw new ApiError(
+      400,
+      'Validation Error',
+      `reminderDaysBefore must be a whole number from 0 to ${MAX_REMINDER_DAYS}`
+    );
+  }
+  return n;
+}
+
+// Month and year are optional together; when given, both must be in range.
+function parseMonthYear(month: unknown, year: unknown): { month: number; year: number } | null {
+  if (month === undefined && year === undefined) return null;
+  const m = /^\d{1,2}$/.test(String(month)) ? Number(month) : NaN;
+  const y = /^\d{4}$/.test(String(year)) ? Number(year) : NaN;
+  if (!(m >= 1 && m <= 12) || !(y >= MIN_YEAR && y <= MAX_YEAR)) {
+    throw new ApiError(
+      400,
+      'Validation Error',
+      `month must be 1-12 and year must be ${MIN_YEAR}-${MAX_YEAR}`
+    );
+  }
+  return { month: m, year: y };
+}
+
 function assertBodyWalletMatchesSession(req: WalletRequest, bodyWallet: unknown): void {
   if (bodyWallet && String(bodyWallet) !== req.walletAddress) {
     throw new ApiError(403, 'Forbidden', 'Body wallet does not match the authenticated wallet');
@@ -29,10 +75,12 @@ router.post(
         unit,
         region,
         linkedCampaignId,
-        reminderDaysBefore = 7,
+        reminderDaysBefore,
       } = req.body;
 
       assertBodyWalletMatchesSession(req, farmerWallet);
+      const volume = parseExpectedVolume(expectedVolume);
+      const reminderDays = reminderDaysBefore === undefined ? 7 : parseReminderDays(reminderDaysBefore);
 
       const sessionWallet = req.walletAddress as string;
 
@@ -75,11 +123,11 @@ router.post(
           plantedDate: pDate,
           expectedHarvestStart: hStart,
           expectedHarvestEnd: hEnd,
-          expectedVolume: expectedVolume ? parseFloat(expectedVolume) : null,
+          expectedVolume: volume,
           unit,
           region,
           linkedCampaignId,
-          reminderDaysBefore,
+          reminderDaysBefore: reminderDays,
         },
       });
 
@@ -119,9 +167,10 @@ router.get('/crop-plans/aggregate', async (req: Request, res: Response, next: Ne
     if (region) where.region = String(region);
     if (cropName) where.cropName = String(cropName);
 
-    if (month && year) {
-      const startDate = new Date(Number(year), Number(month) - 1, 1);
-      const endDate = new Date(Number(year), Number(month), 0, 23, 59, 59);
+    const monthYear = parseMonthYear(month, year);
+    if (monthYear) {
+      const startDate = new Date(monthYear.year, monthYear.month - 1, 1);
+      const endDate = new Date(monthYear.year, monthYear.month, 0, 23, 59, 59);
       where.expectedHarvestStart = { gte: startDate, lte: endDate };
     }
 
@@ -139,13 +188,14 @@ router.get('/crop-plans/aggregate', async (req: Request, res: Response, next: Ne
 
     const summary = cropPlans.reduce(
       (acc, plan) => {
-        const key = `${plan.cropName}_${plan.unit || 'units'}`;
+        // Region is part of the key so plans from different regions are never summed under one label (#1552).
+        const key = `${plan.cropName}|${plan.unit || 'units'}|${plan.region ?? ''}`;
         if (!acc[key]) {
           acc[key] = {
             cropName: plan.cropName,
             totalExpectedVolume: 0,
             unit: plan.unit || 'units',
-            region: plan.region,
+            region: plan.region ?? null,
             planCount: 0,
           };
         }

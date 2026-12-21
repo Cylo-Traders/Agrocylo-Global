@@ -6,6 +6,11 @@ import { requireWallet, requireAnyRole, type WalletRequest } from '../middleware
 
 const router = Router();
 
+// Wallet addresses are case-insensitive for ownership checks.
+function sameWallet(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
+}
+
 // Create new Equipment/Input/Tool listing
 router.post(
   '/equipment/listings',
@@ -94,17 +99,21 @@ router.get('/equipment/listings', async (req: Request, res: Response, next: Next
   }
 });
 
-// Rent equipment / tools with deposit
-router.post('/equipment/rent', async (req: Request, res: Response, next: NextFunction) => {
+// Rent equipment / tools with deposit. The renter is the authenticated wallet;
+// a body `renterWallet` is accepted only if it names that same wallet (#1545).
+router.post(
+  '/equipment/rent',
+  requireWallet,
+  async (req: WalletRequest, res: Response, next: NextFunction) => {
   try {
     const { listingId, renterWallet, startDate, endDate } = req.body;
+    const sessionWallet = req.walletAddress as string;
 
-    if (!listingId || !renterWallet || !startDate || !endDate) {
-      throw new ApiError(
-        400,
-        'Validation Error',
-        'listingId, renterWallet, startDate, and endDate are required'
-      );
+    if (!listingId || !startDate || !endDate) {
+      throw new ApiError(400, 'Validation Error', 'listingId, startDate, and endDate are required');
+    }
+    if (renterWallet && !sameWallet(String(renterWallet), sessionWallet)) {
+      throw new ApiError(403, 'Forbidden', 'renterWallet does not match the authenticated wallet');
     }
 
     const listing = await prisma.equipmentListing.findUnique({ where: { id: listingId } });
@@ -154,7 +163,7 @@ router.post('/equipment/rent', async (req: Request, res: Response, next: NextFun
       return tx.equipmentRental.create({
         data: {
           listingId,
-          renterWallet,
+          renterWallet: sessionWallet,
           startDate: start,
           endDate: end,
           status: 'ACTIVE',
@@ -168,15 +177,19 @@ router.post('/equipment/rent', async (req: Request, res: Response, next: NextFun
   } catch (err) {
     next(err);
   }
-});
+  }
+);
 
-// Return equipment and trigger deposit refund
+// Return equipment and trigger deposit refund. Only the renter or the lister may
+// return a rental; only the lister may withhold the deposit (#1545).
 router.post(
   '/equipment/rentals/:id/return',
-  async (req: Request, res: Response, next: NextFunction) => {
+  requireWallet,
+  async (req: WalletRequest, res: Response, next: NextFunction) => {
     try {
       const { id } = req.params;
       const { confirmCondition = true } = req.body;
+      const caller = req.walletAddress as string;
 
       const rental = await prisma.equipmentRental.findUnique({
         where: { id },
@@ -185,6 +198,16 @@ router.post(
 
       if (!rental) {
         throw new ApiError(404, 'Not Found', 'Rental record not found');
+      }
+
+      const isRenter = sameWallet(rental.renterWallet, caller);
+      const isLister = sameWallet(rental.listing.ownerWallet, caller);
+      if (!isRenter && !isLister) {
+        throw new ApiError(403, 'Forbidden', 'Only the renter or the lister can return this rental');
+      }
+      const withholdDeposit = confirmCondition === false || confirmCondition === 'false';
+      if (withholdDeposit && !isLister) {
+        throw new ApiError(403, 'Forbidden', 'Only the lister can withhold the deposit');
       }
 
       if (rental.status === 'RETURNED') {
