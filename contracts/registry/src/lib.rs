@@ -616,6 +616,7 @@ impl RegistryContract {
         disputed_buyer_share_bps: Option<u32>,
     ) -> Result<ReputationRecord, RegistryError> {
         let refs = read_contract_refs(&env)?;
+        require_not_paused(&env)?;
         source_contract.require_auth();
 
         if !is_authorized_contract(&source_contract, &refs) {
@@ -728,6 +729,7 @@ impl RegistryContract {
         quantity: i128,
     ) -> Result<u64, RegistryError> {
         require_initialized(&env)?;
+        require_not_paused(&env)?;
         let refs = read_contract_refs(&env)?;
         source_contract.require_auth();
         if !is_authorized_contract(&source_contract, &refs) {
@@ -793,6 +795,7 @@ impl RegistryContract {
         order_id: u64,
     ) -> Result<(), RegistryError> {
         require_initialized(&env)?;
+        require_not_paused(&env)?;
         let refs = read_contract_refs(&env)?;
         source_contract.require_auth();
         if !is_authorized_contract(&source_contract, &refs) {
@@ -949,12 +952,14 @@ fn require_governed_caller(env: &Env, caller: &Address) -> Result<(), RegistryEr
     Ok(())
 }
 
-/// Gates `register_farmer`/`register_campaign` only — deliberately *not*
-/// `record_order_outcome`, which the escrow contracts invoke via a plain
-/// (non-`try_`) cross-contract call as part of their own `confirm_receipt`/
-/// `resolve_dispute` core paths. Pausing that too would let a registry
-/// pause brick unrelated escrow functionality, which is a bigger blast
-/// radius than the pause is meant to have — see `docs/CONTRACT_UPGRADES.md`.
+/// Enforces the emergency pause policy across all business-state mutating
+/// entrypoints (`register_farmer`, `register_campaign`, `record_order_outcome`,
+/// `mint_batch`, and `link_batch_to_order`).
+///
+/// Administrative and recovery operations (`unpause`, `upgrade`, `migrate`,
+/// `set_guardian`, `set_governance_contract`, `bump_instance_ttl`) as well as
+/// all read-only queries remain intentionally exempt so incident response and
+/// state inspection can proceed while paused. See `docs/CONTRACT_UPGRADES.md`.
 fn require_not_paused(env: &Env) -> Result<(), RegistryError> {
     if env
         .storage()
