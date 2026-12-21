@@ -1,6 +1,7 @@
 extern crate std;
 
 use soroban_sdk::{
+    contract, contractimpl, symbol_short,
     testutils::{Address as _, Events, Ledger, LedgerInfo},
     token::{Client as TokenClient, StellarAssetClient},
     vec, Address, Env,
@@ -857,4 +858,66 @@ fn test_event_schema_version_full_lifecycle() {
         !events.is_empty(),
         "Events should be emitted during full lifecycle"
     );
+}
+
+#[contract]
+pub struct ZeroReportingMockEscrow;
+
+#[contractimpl]
+impl ZeroReportingMockEscrow {
+    pub fn configure(env: Env, token: Address, payout: i128) {
+        env.storage().instance().set(&symbol_short!("tok"), &token);
+        env.storage().instance().set(&symbol_short!("pay"), &payout);
+    }
+
+    pub fn invest(env: Env, investor: Address, _campaign_id: u64, amount: i128) {
+        investor.require_auth();
+        let token: Address = env.storage().instance().get(&symbol_short!("tok")).unwrap();
+        TokenClient::new(&env, &token).transfer(&investor, &env.current_contract_address(), &amount);
+    }
+
+    pub fn claim_returns(env: Env, caller: Address, _campaign_id: u64) -> i128 {
+        caller.require_auth();
+        let token: Address = env.storage().instance().get(&symbol_short!("tok")).unwrap();
+        let payout: i128 = env.storage().instance().get(&symbol_short!("pay")).unwrap();
+        // Transfer actual tokens to the basket, but misreport 0.
+        TokenClient::new(&env, &token).transfer(&env.current_contract_address(), &caller, &payout);
+        0
+    }
+}
+
+#[test]
+fn test_sweep_records_actual_delta_when_escrow_reports_zero() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let depositor = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin);
+    let token_id = token_contract.address();
+    let asset = StellarAssetClient::new(&env, &token_id);
+    let tok = TokenClient::new(&env, &token_id);
+
+    let mock_escrow_id = env.register(ZeroReportingMockEscrow, ());
+    let mock_client = ZeroReportingMockEscrowClient::new(&env, &mock_escrow_id);
+    mock_client.configure(&token_id, &1_500);
+
+    let basket_addr = env.register(InvestmentBasketContract, ());
+    let basket = InvestmentBasketContractClient::new(&env, &basket_addr);
+    basket.initialize(&admin, &mock_escrow_id);
+
+    asset.mint(&depositor, &1_000);
+    asset.mint(&mock_escrow_id, &500); // yield on top of 1_000 invested
+
+    let constituents = vec![&env, (1u64, 10_000u32)];
+    let basket_id = basket.create_basket(&admin, &token_id, &constituents, &0, &0);
+    basket.deposit(&depositor, &basket_id, &1_000);
+    basket.fund_basket(&depositor, &basket_id);
+
+    let before_claim = tok.balance(&depositor);
+    let claimed = basket.claim_basket_returns(&depositor, &basket_id);
+    assert_eq!(claimed, 1_500);
+    assert_eq!(tok.balance(&depositor), before_claim + 1_500);
+    assert_eq!(tok.balance(&basket_addr), 0);
 }
