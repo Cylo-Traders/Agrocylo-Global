@@ -310,6 +310,28 @@ export const adminEndpoints: OpenAPIEndpoint[] = [
 ];
 
 // ──────────────────────────────────────────────────────────────────────────
+// Forecast Endpoints
+// ──────────────────────────────────────────────────────────────────────────
+
+export const forecastEndpoints: OpenAPIEndpoint[] = [
+  {
+    method: 'GET',
+    path: '/forecast/observations',
+    summary: 'Get timestamped forecast observations',
+    description:
+      'Returns observed price history and crop-plan yield estimates for the authenticated farmer',
+    tags: ['forecast'],
+    authentication: 'Bearer',
+    parameters: [
+      { name: 'crop', in: 'query' },
+      { name: 'region', in: 'query' },
+      { name: 'currency', in: 'query' },
+    ],
+    statusCode: 200,
+  },
+];
+
+// ──────────────────────────────────────────────────────────────────────────
 // Register all endpoints
 // ──────────────────────────────────────────────────────────────────────────
 
@@ -321,4 +343,5 @@ export function registerAllEndpoints(): void {
   registry.registerBatch(notificationEndpoints);
   registry.registerBatch(disputeEndpoints);
   registry.registerBatch(adminEndpoints);
+  registry.registerBatch(forecastEndpoints);
 }
