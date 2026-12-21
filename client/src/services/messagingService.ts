@@ -287,7 +287,10 @@ export async function reportMessage(
   messageId: string,
   reason: string
 ): Promise<void> {
-  await apiRequest(`${CONVERSATIONS_API}/${conversationId}/report`, { method: 'POST', body: { messageId, reason } });
+  await apiRequest(
+    `${CONVERSATIONS_API}/${conversationId}/messages/${messageId}/report`,
+    { method: 'POST', body: { reason } },
+  );
 }
 
 // Typing Indicators 

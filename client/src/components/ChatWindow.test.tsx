@@ -19,7 +19,11 @@ const message: Message = {
 
 const roots: Root[] = [];
 
-function renderChat(onSearch: (query: string) => Promise<Message[]>, messages: Message[] = []) {
+function renderChat(
+  onSearch: (query: string) => Promise<Message[]>,
+  messages: Message[] = [],
+  onReport?: (messageId: string, reason: string) => Promise<void> | void,
+) {
   const container = document.createElement('div');
   document.body.append(container);
   const root = createRoot(container);
@@ -36,6 +40,7 @@ function renderChat(onSearch: (query: string) => Promise<Message[]>, messages: M
     onDelete: vi.fn(),
     onReact: vi.fn(),
     onTyping: vi.fn(),
+    onReport,
     onSearch,
   })));
   return container;
@@ -94,5 +99,81 @@ describe('ChatWindow message search', () => {
       fireEvent.keyDown(search, { key: 'Enter' });
     });
     expect(await screen.findByText('Search failed: Search unavailable')).not.toBeNull();
+  });
+});
+
+describe('ChatWindow message reporting', () => {
+  it('prompts for a reason, submits report, and shows success feedback', async () => {
+    const onReport = vi.fn().mockResolvedValue(undefined);
+    renderChat(vi.fn(), [message], onReport);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Report message' }));
+    });
+
+    const reasonInput = screen.getByLabelText('Reason');
+    await act(async () => {
+      fireEvent.change(reasonInput, { target: { value: '  Spam link  ' } });
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Submit Report' }));
+    });
+
+    expect(onReport).toHaveBeenCalledTimes(1);
+    expect(onReport).toHaveBeenCalledWith('match-1', 'Spam link');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('status').textContent).toContain('Message reported');
+  });
+
+  it('prevents duplicate submissions while a report is in flight', async () => {
+    let resolveReport!: () => void;
+    const onReport = vi.fn(
+      () => new Promise<void>((resolve) => { resolveReport = resolve; }),
+    );
+    renderChat(vi.fn(), [message], onReport);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Report message' }));
+    });
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('Reason'), { target: { value: 'Scam' } });
+    });
+
+    const submitButton = screen.getByRole('button', { name: 'Submit Report' });
+    await act(async () => {
+      fireEvent.click(submitButton);
+    });
+
+    const submittingButton = screen.getByRole('button', { name: 'Submitting...' }) as HTMLButtonElement;
+    expect(submittingButton.disabled).toBe(true);
+    await act(async () => {
+      fireEvent.click(submittingButton);
+    });
+    expect(onReport).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveReport();
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('keeps the report dialog open with error feedback when submission fails', async () => {
+    const onReport = vi.fn().mockRejectedValue(new Error('Network error'));
+    renderChat(vi.fn(), [message], onReport);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Report message' }));
+    });
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('Reason'), { target: { value: 'Harassment' } });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Submit Report' }));
+    });
+
+    expect(screen.getByRole('dialog')).not.toBeNull();
+    expect(screen.getByRole('alert').textContent).toContain('Network error');
+    expect((screen.getByLabelText('Reason') as HTMLTextAreaElement).value).toBe('Harassment');
   });
 });

@@ -1,6 +1,17 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Button } from '@/components/ui/button';
+import { Label } from '@/components/ui/label';
+import { Textarea } from '@/components/ui/textarea';
 import { normalizeParticipantId, type Message, type User } from '../types/messaging';
 
 interface ChatWindowProps {
@@ -19,7 +30,7 @@ interface ChatWindowProps {
   onReact: (messageId: string, emoji: string) => void;
   onTyping: () => void;
   onBlock?: () => void;
-  onReport?: (messageId: string) => void;
+  onReport?: (messageId: string, reason: string) => Promise<void> | void;
   onMute?: () => void;
   onSearch?: (query: string) => Promise<Message[]>;
 }
@@ -59,10 +70,16 @@ export default function ChatWindow({
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [reportingMessage, setReportingMessage] = useState<Message | null>(null);
+  const [reportReason, setReportReason] = useState('');
+  const [isSubmittingReport, setIsSubmittingReport] = useState(false);
+  const [reportError, setReportError] = useState<string | null>(null);
+  const [reportSuccess, setReportSuccess] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const searchRequestRef = useRef(0);
+  const reportSubmittingRef = useRef(false);
   const visibleMessages = [
     ...messages,
     ...(selectedSearchMessage && !messages.some((message) => message.id === selectedSearchMessage.id)
@@ -182,6 +199,46 @@ export default function ChatWindow({
   const isOwnMessage = (msg: Message) =>
     normalizeParticipantId(msg.senderId) === normalizeParticipantId(currentUserId);
 
+  const openReportDialog = (msg: Message) => {
+    setReportingMessage(msg);
+    setReportReason('');
+    setReportError(null);
+    setReportSuccess(null);
+  };
+
+  const closeReportDialog = () => {
+    if (reportSubmittingRef.current || isSubmittingReport) return;
+    setReportingMessage(null);
+    setReportReason('');
+    setReportError(null);
+  };
+
+  const handleReportSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onReport || !reportingMessage || reportSubmittingRef.current) return;
+
+    const trimmedReason = reportReason.trim();
+    if (!trimmedReason) {
+      setReportError('Please provide a reason for reporting this message.');
+      return;
+    }
+
+    reportSubmittingRef.current = true;
+    setIsSubmittingReport(true);
+    setReportError(null);
+    try {
+      await onReport(reportingMessage.id, trimmedReason);
+      setReportingMessage(null);
+      setReportReason('');
+      setReportSuccess('Message reported. Thank you for your feedback.');
+    } catch (err) {
+      setReportError(err instanceof Error ? err.message : 'Failed to report message');
+    } finally {
+      reportSubmittingRef.current = false;
+      setIsSubmittingReport(false);
+    }
+  };
+
   return (
     <div className="flex flex-col h-full bg-gray-50">
       {/* Header  */}
@@ -283,6 +340,24 @@ export default function ChatWindow({
               ))}
             </ul>
           )}
+        </div>
+      )}
+
+      {/* Report feedback banner */}
+      {reportSuccess && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center justify-between border-b border-green-200 bg-green-50 px-4 py-2 text-sm text-green-800"
+        >
+          <span>{reportSuccess}</span>
+          <button
+            type="button"
+            onClick={() => setReportSuccess(null)}
+            className="text-xs font-medium text-green-700 hover:text-green-900"
+          >
+            Dismiss
+          </button>
         </div>
       )}
 
@@ -417,7 +492,13 @@ export default function ChatWindow({
                       </>
                     )}
                     {onReport && (
-                      <button onClick={() => onReport(msg.id)} className="p-1 hover:bg-gray-100 rounded text-gray-500">
+                      <button
+                        type="button"
+                        onClick={() => openReportDialog(msg)}
+                        aria-label="Report message"
+                        title="Report message"
+                        className="p-1 hover:bg-gray-100 rounded text-gray-500"
+                      >
                         ⚠️
                       </button>
                     )}
@@ -487,6 +568,63 @@ export default function ChatWindow({
         </div>
         <p className="mt-2 text-xs text-gray-500">Attachments are not available yet.</p>
       </div>
+
+      <Dialog
+        open={reportingMessage !== null}
+        onOpenChange={(open) => {
+          if (!open) closeReportDialog();
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Report Message</DialogTitle>
+            <DialogDescription>
+              Tell us why you are reporting this message.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleReportSubmit} className="space-y-4">
+            {reportingMessage && (
+              <p className="rounded-md bg-gray-100 px-3 py-2 text-sm text-gray-700 line-clamp-3">
+                {reportingMessage.content}
+              </p>
+            )}
+            <div className="space-y-2">
+              <Label htmlFor="report-message-reason">Reason</Label>
+              <Textarea
+                id="report-message-reason"
+                value={reportReason}
+                onChange={(e) => setReportReason(e.target.value)}
+                placeholder="Describe the issue (e.g. spam, harassment, scam)..."
+                maxLength={1000}
+                disabled={isSubmittingReport}
+                required
+              />
+            </div>
+            {reportError && (
+              <p role="alert" className="text-sm text-red-600">
+                {reportError}
+              </p>
+            )}
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={closeReportDialog}
+                disabled={isSubmittingReport}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant="destructive"
+                disabled={isSubmittingReport || !reportReason.trim()}
+              >
+                {isSubmittingReport ? 'Submitting...' : 'Submit Report'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
