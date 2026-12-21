@@ -15,11 +15,12 @@ import { requireWallet, type WalletRequest } from '../middleware/walletAuth.js';
 import {
   CreateOrderSchema,
   ListOrdersQuerySchema,
+  encodeOrderCursor,
   OrderIdParamSchema,
   type CreateOrderInput,
   type ListOrdersQuery,
 } from '../schemas/order.js';
-import { OrderSchema } from '../schemas/responses.js';
+import { OrderPageSchema, OrderSchema } from '../schemas/responses.js';
 import {
   requireIdempotencyKey,
   getCachedResponse,
@@ -31,85 +32,64 @@ import { asyncHandler } from '../middleware/asyncHandler.js';
 
 const router = Router();
 
-// GET /orders?buyerAddress=... or ?farmerAddress=...
+// GET /orders?buyerAddress=... or ?farmerAddress=...[&limit=20&cursor=...]
 router.get(
   '/orders',
   requireWallet,
   validateQuery(ListOrdersQuerySchema),
-  validateResponse(z.array(OrderSchema)),
+  validateResponse(OrderPageSchema),
   asyncHandler(async (req: WalletRequest, res: Response) => {
     const walletAddress = req.walletAddress!;
-    const { buyerAddress, farmerAddress } =
+    const { buyerAddress, farmerAddress, limit, cursor } =
       req.query as unknown as ListOrdersQuery;
 
-    if (buyerAddress) {
-      if (buyerAddress !== walletAddress) {
-        problemDetail(
-          res,
-          req,
-          403,
-          'Forbidden',
-          "Cannot view another wallet's orders",
-        );
-        return;
-      }
-      const orders = await prisma.order.findMany({
-        where: { buyerAddress },
-        orderBy: { createdAt: 'desc' },
-        include: {
-          campaign: {
-            select: {
-              farmerAddress: true,
-              tokenAddress: true,
-              onChainId: true,
-            },
-          },
-        },
-      });
-      jsonValidated(res, z.array(OrderSchema), 200, orders);
+    // Every address supplied must be the session wallet.
+    if (
+      [buyerAddress, farmerAddress].some(
+        (address) => address !== undefined && address !== walletAddress,
+      )
+    ) {
+      problemDetail(
+        res,
+        req,
+        403,
+        'Forbidden',
+        "Cannot view another wallet's orders",
+      );
       return;
     }
 
-    if (farmerAddress) {
-      if (farmerAddress !== walletAddress) {
-        problemDetail(
-          res,
-          req,
-          403,
-          'Forbidden',
-          "Cannot view another wallet's orders",
-        );
-        return;
-      }
-      const campaigns = await prisma.campaign.findMany({
-        where: { farmerAddress: farmerAddress },
-        select: { id: true },
-      });
-      const campaignIds = campaigns.map((c) => c.id);
-      const orders = await prisma.order.findMany({
-        where: { campaignId: { in: campaignIds } },
-        orderBy: { createdAt: 'desc' },
-        include: {
-          campaign: {
-            select: {
-              farmerAddress: true,
-              tokenAddress: true,
-              onChainId: true,
-            },
+    // Keyset pagination: id breaks ties between equal createdAt values, and the
+    // wallet scope is applied to every page regardless of the cursor contents.
+    const rows = await prisma.order.findMany({
+      where: {
+        ...(buyerAddress
+          ? { buyerAddress: walletAddress }
+          : { campaign: { farmerAddress: walletAddress } }),
+        ...(cursor && {
+          OR: [
+            { createdAt: { lt: cursor.createdAt } },
+            { createdAt: cursor.createdAt, id: { lt: cursor.id } },
+          ],
+        }),
+      },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: limit + 1,
+      include: {
+        campaign: {
+          select: {
+            farmerAddress: true,
+            tokenAddress: true,
+            onChainId: true,
           },
         },
-      });
-      jsonValidated(res, z.array(OrderSchema), 200, orders);
-      return;
-    }
+      },
+    });
 
-    problemDetail(
-      res,
-      req,
-      400,
-      'Bad Request',
-      'Either buyerAddress or farmerAddress is required',
-    );
+    const items = rows.slice(0, limit);
+    const nextCursor =
+      rows.length > limit ? encodeOrderCursor(items[items.length - 1]) : null;
+    jsonValidated(res, OrderPageSchema, 200, { items, nextCursor });
   }),
 );
 

@@ -28,6 +28,7 @@ import {
 import {
   CampaignDetailSchema,
   CampaignListResponseSchema,
+  OrderPageSchema,
   CampaignSchema,
   InvestmentSchema,
   OrderSchema,
@@ -343,8 +344,8 @@ registry.registerPath({
   request: { query: ListOrdersQuerySchema },
   responses: {
     200: {
-      description: 'Order list',
-      content: { 'application/json': { schema: z.array(OrderSchema) } },
+      description: 'Page of orders, newest first',
+      content: { 'application/json': { schema: OrderPageSchema } },
     },
     400: validationResponse,
   },
