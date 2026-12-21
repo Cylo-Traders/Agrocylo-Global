@@ -405,12 +405,11 @@ describe('GET /api/v1/orders', () => {
     const res = await request(app).get(`/api/v1/orders?buyerAddress=${BUYER}`);
 
     expect(res.status).toBe(200);
-    expect(res.body).toHaveLength(1);
-    expect(res.body[0].buyerAddress).toBe(BUYER);
+    expect(res.body.items).toHaveLength(1);
+    expect(res.body.items[0].buyerAddress).toBe(BUYER);
   });
 
   it('returns orders for a farmer address', async () => {
-    db.campaign.findMany.mockResolvedValue([{ id: CAMPAIGN_UUID }]);
     db.order.findMany.mockResolvedValue([mockOrder]);
 
     const res = await request(app).get(
@@ -418,7 +417,7 @@ describe('GET /api/v1/orders', () => {
     );
 
     expect(res.status).toBe(200);
-    expect(res.body).toHaveLength(1);
+    expect(res.body.items).toHaveLength(1);
   });
 
   it('returns 400 when neither address is provided', async () => {

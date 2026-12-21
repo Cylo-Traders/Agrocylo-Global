@@ -92,6 +92,11 @@ export const OrderSchema = z.object({
   campaign: OrderCampaignRefSchema.optional(),
 });
 
+export const OrderPageSchema = z.object({
+  items: z.array(OrderSchema),
+  nextCursor: z.string().nullable(),
+});
+
 export const MilestoneItemSchema = z.object({
   name: z.string(),
   percentage: z.number(),
