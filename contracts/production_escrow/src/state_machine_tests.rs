@@ -275,7 +275,14 @@ fn apply_op(h: &mut SMHarness<'_>, op: &Op) -> bool {
             let farmer = h.farmer.clone();
             let attester = h.attester.clone();
             h.client
-                .try_mark_harvest(&farmer, &attester, &h.campaign_id)
+                .try_mark_harvest(
+                    &farmer,
+                    &attester,
+                    &h.campaign_id,
+                    &soroban_sdk::String::from_str(&h.env, "Maize"),
+                    &500,
+                    &soroban_sdk::String::from_str(&h.env, "kg"),
+                )
                 .is_ok()
         }
         Op::CreateOrder { buyer_idx, amount } => {
@@ -501,8 +508,14 @@ fn test_state_machine_settle_then_parallel_claims() {
     h.client.start_production(&h.farmer, &h.campaign_id);
     let (_, fee_bal) = check_invariants(&h, None, 0);
 
-    h.client
-        .mark_harvest(&h.farmer, &h.attester, &h.campaign_id);
+    h.client.mark_harvest(
+        &h.farmer,
+        &h.attester,
+        &h.campaign_id,
+        &soroban_sdk::String::from_str(&h.env, "Maize"),
+        &500,
+        &soroban_sdk::String::from_str(&h.env, "kg"),
+    );
     let (_, fee_bal) = check_invariants(&h, None, fee_bal);
 
     h.client.settle(&h.farmer, &h.campaign_id);
@@ -546,8 +559,14 @@ fn test_state_machine_interleaved_claim_and_fail() {
     h.client.invest(&h.investors[1], &h.campaign_id, &6_000);
 
     h.client.start_production(&h.farmer, &h.campaign_id);
-    h.client
-        .mark_harvest(&h.farmer, &h.attester, &h.campaign_id);
+    h.client.mark_harvest(
+        &h.farmer,
+        &h.attester,
+        &h.campaign_id,
+        &soroban_sdk::String::from_str(&h.env, "Maize"),
+        &500,
+        &soroban_sdk::String::from_str(&h.env, "kg"),
+    );
 
     let fee_bal = token_balance_sm(&h, &h.fee_collector);
 

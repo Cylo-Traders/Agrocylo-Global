@@ -263,6 +263,15 @@ pub struct Campaign {
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HarvestRecord {
+    pub crop: String,
+    pub quantity: i128,
+    pub unit: String,
+    pub harvest_date: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Order {
     pub id: u64,
     pub campaign_id: u64,
@@ -388,6 +397,9 @@ pub enum DataKey {
     /// Issue #1572: batch_id minted in the registry for a campaign's harvest,
     /// so `confirm_order` can link orders to that batch.
     CampaignBatchId(u64),
+    /// Issue #1636: attested harvest produce facts (crop, quantity, unit,
+    /// harvest_date), stored separately from `Campaign.total_raised`.
+    CampaignHarvest(u64),
 }
 
 /// Current on-chain storage layout version (Issue #757). Bump when a stored
@@ -436,6 +448,10 @@ pub const SPLIT_FUNDING_DEADLINE_SECS: u64 = ORDER_EXPIRY_SECS;
 
 /// Issue #1279: upper bound on orders inspected per migration transaction.
 pub const MAX_VOLUME_MIGRATION_BATCH: u32 = 50;
+
+/// Issue #1636: bounded string lengths for harvest provenance fields.
+const MAX_CROP_LEN: u32 = 64;
+const MAX_UNIT_LEN: u32 = 32;
 
 /// The ordered sequence of milestones. Index 1 = Planted, 2 = Growing, etc.
 /// A campaign starts at milestone 0 (no milestones advanced).
@@ -672,11 +688,17 @@ impl ProductionEscrowContract {
     }
 
     pub fn get_campaign_value_cap(env: Env, token: Address) -> Option<i128> {
-        env.storage().instance().get(&DataKey::CampaignValueCap(token))
+        env.storage()
+            .instance()
+            .get(&DataKey::CampaignValueCap(token))
     }
 
     /// Issue #1286: governance-controlled active-campaign concurrency limit.
-    pub fn set_max_active_campaigns(env: Env, caller: Address, limit: u32) -> Result<(), EscrowError> {
+    pub fn set_max_active_campaigns(
+        env: Env,
+        caller: Address,
+        limit: u32,
+    ) -> Result<(), EscrowError> {
         caller.require_auth();
         require_governed_caller(&env, &caller)?;
         if limit == 0 {
@@ -1049,13 +1071,19 @@ impl ProductionEscrowContract {
         Ok(())
     }
 
-    /// Farmer signals harvest done. Releases the harvest tranche.
-    /// Requires independent attester co-signature to prevent farmer self-attest exploits.
+    /// Farmer signals harvest done with explicit attested produce metadata
+    /// (`crop`, `harvest_quantity`, `harvest_unit`) and releases the harvest
+    /// tranche. Requires independent attester co-signature so both farmer and
+    /// attester authorize the attested harvest facts and prevent self-attest
+    /// exploits.
     pub fn mark_harvest(
         env: Env,
         farmer: Address,
         attester_caller: Address,
         campaign_id: u64,
+        crop: String,
+        harvest_quantity: i128,
+        harvest_unit: String,
     ) -> Result<(), EscrowError> {
         farmer.require_auth();
         attester_caller.require_auth();
@@ -1064,6 +1092,12 @@ impl ProductionEscrowContract {
         let attester_addr = attester(&env)?;
         if attester_caller != attester_addr {
             return Err(EscrowError::NotAdmin);
+        }
+        if harvest_quantity <= 0
+            || !is_valid_non_blank(&crop, MAX_CROP_LEN)
+            || !is_valid_non_blank(&harvest_unit, MAX_UNIT_LEN)
+        {
+            return Err(EscrowError::InvalidAmount);
         }
         let mut campaign = load_campaign(&env, campaign_id)?;
         if campaign.farmer != farmer {
@@ -1086,15 +1120,30 @@ impl ProductionEscrowContract {
             release_tranche_internal(&env, &mut campaign, delta)?;
         }
 
+        let harvest_date = env.ledger().timestamp();
+        let harvest_record = HarvestRecord {
+            crop: crop.clone(),
+            quantity: harvest_quantity,
+            unit: harvest_unit.clone(),
+            harvest_date,
+        };
+        let harvest_key = DataKey::CampaignHarvest(campaign_id);
+        env.storage()
+            .persistent()
+            .set(&harvest_key, &harvest_record);
+        env.storage()
+            .persistent()
+            .extend_ttl(&harvest_key, TTL_THRESHOLD, TTL_EXTEND);
+
         save_campaign(&env, &campaign);
         env.events().publish(
             (t_campaign(), symbol_short!("harvest")),
             (campaign_id, farmer.clone()),
         );
 
-        // Issue #1572: mint a provenance batch in the registry (best-effort).
-        // If a registry is configured, record harvest metadata and store the
-        // resulting batch_id so `confirm_order` can link orders to it.
+        // Issue #1572 / #1636: mint a provenance batch in the registry
+        // (best-effort) using the attested produce crop, quantity, and unit —
+        // kept strictly separate from `campaign.total_raised` funding amounts.
         // A registry failure does not roll back the harvest — provenance is
         // observability, not a fund-safety invariant.
         if let Some(registry) = env
@@ -1102,22 +1151,21 @@ impl ProductionEscrowContract {
             .instance()
             .get::<_, Address>(&DataKey::RegistryContract)
         {
-            let harvest_date = env.ledger().timestamp();
-            // Use total_raised as the quantity proxy (token base units).
-            // A future Campaign field can supply an explicit crop quantity.
-            let crop_label = String::from_str(&env, "harvest");
             if let Ok(batch_id) = registry_client::mint_batch(
                 &env,
                 &registry,
                 campaign_id,
                 &farmer,
-                crop_label,
+                crop,
                 harvest_date,
-                campaign.total_raised,
+                harvest_quantity,
+                harvest_unit,
             ) {
+                let batch_key = DataKey::CampaignBatchId(campaign_id);
+                env.storage().persistent().set(&batch_key, &batch_id);
                 env.storage()
                     .persistent()
-                    .set(&DataKey::CampaignBatchId(campaign_id), &batch_id);
+                    .extend_ttl(&batch_key, TTL_THRESHOLD, TTL_EXTEND);
             }
         }
 
@@ -1635,9 +1683,7 @@ impl ProductionEscrowContract {
         // (cancel_order, batch_refund_orders, exit_unfunded_split_order,
         // resolve_split_dispute::RefundCoBuyers) stay reachable in terminal
         // states.
-        if campaign.status == CampaignStatus::Failed
-            || campaign.status == CampaignStatus::Settled
-        {
+        if campaign.status == CampaignStatus::Failed || campaign.status == CampaignStatus::Settled {
             return Err(SplitOrderError::CampaignAlreadyTerminal);
         }
         // Issue #1276: match the exact-receipt policy used by invest and
@@ -1705,9 +1751,7 @@ impl ProductionEscrowContract {
         // would silently mutate order state. Loading the campaign here also
         // avoids a second load in the threshold branch below.
         let mut campaign = load_campaign(&env, order.campaign_id)?;
-        if campaign.status == CampaignStatus::Failed
-            || campaign.status == CampaignStatus::Settled
-        {
+        if campaign.status == CampaignStatus::Failed || campaign.status == CampaignStatus::Settled {
             return Err(SplitOrderError::CampaignAlreadyTerminal);
         }
 
@@ -1995,9 +2039,7 @@ impl ProductionEscrowContract {
         // Issue #455 / #1274: reject late confirmations once the campaign is
         // terminal. Previously only Settled was rejected, so a Failed
         // campaign could still receive new revenue from stragglers.
-        if campaign.status == CampaignStatus::Failed
-            || campaign.status == CampaignStatus::Settled
-        {
+        if campaign.status == CampaignStatus::Failed || campaign.status == CampaignStatus::Settled {
             return Err(EscrowError::CampaignAlreadyTerminal);
         }
 
@@ -2681,6 +2723,23 @@ impl ProductionEscrowContract {
         load_campaign(&env, campaign_id)
     }
 
+    /// Issue #1636: returns the attested harvest metadata (crop, quantity,
+    /// unit, harvest_date) recorded by `mark_harvest`, separate from campaign
+    /// funding amounts.
+    pub fn get_harvest(env: Env, campaign_id: u64) -> Option<HarvestRecord> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::CampaignHarvest(campaign_id))
+    }
+
+    /// Returns the registry provenance `batch_id` minted for a campaign's
+    /// harvest, if a registry was configured when `mark_harvest` succeeded.
+    pub fn get_campaign_batch_id(env: Env, campaign_id: u64) -> Option<u64> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::CampaignBatchId(campaign_id))
+    }
+
     pub fn get_order(env: Env, order_id: u64) -> Result<Order, EscrowError> {
         env.storage()
             .persistent()
@@ -2739,11 +2798,11 @@ mod registry_client {
         Ok(())
     }
 
-    /// Issue #1572: mint a harvest batch in the registry, returning the new
-    /// batch_id. Best-effort: if the registry is not configured, returns `None`.
-    /// Uses `try_invoke_contract` so a registry failure is surfaced as an
-    /// `Err` rather than a trap, allowing the caller to decide whether to
-    /// propagate or ignore it.
+    /// Issue #1572 / #1636: mint a harvest batch in the registry, returning the
+    /// new batch_id. Best-effort: uses `try_invoke_contract` so a registry
+    /// failure is surfaced as an `Err` rather than a trap, allowing the caller
+    /// to decide whether to propagate or ignore it.
+    #[allow(clippy::too_many_arguments)]
     pub fn mint_batch(
         env: &Env,
         registry: &Address,
@@ -2752,6 +2811,7 @@ mod registry_client {
         crop: String,
         harvest_date: u64,
         quantity: i128,
+        unit: String,
     ) -> Result<u64, ()> {
         let func = Symbol::new(env, "mint_batch");
         let mut args: Vec<Val> = Vec::new(env);
@@ -2761,6 +2821,7 @@ mod registry_client {
         args.push_back(crop.into_val(env));
         args.push_back(harvest_date.into_val(env));
         args.push_back(quantity.into_val(env));
+        args.push_back(unit.into_val(env));
         use soroban_sdk::Error as HostError;
         match env.try_invoke_contract::<u64, HostError>(registry, &func, args) {
             Ok(Ok(batch_id)) => Ok(batch_id),
@@ -2805,6 +2866,17 @@ mod governance_client {
             Err(_) => Err(()),
         }
     }
+}
+
+fn is_valid_non_blank(value: &String, max_len: u32) -> bool {
+    let len = value.len();
+    if len == 0 || len > max_len {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let slice = &mut buf[..len as usize];
+    value.copy_into_slice(slice);
+    slice.iter().any(|b| !b.is_ascii_whitespace())
 }
 
 // Checked arithmetic for monetary values (Issue #457).
@@ -2912,10 +2984,7 @@ fn load_campaign(env: &Env, id: u64) -> Result<Campaign, EscrowError> {
 }
 
 fn campaign_is_terminal(status: &CampaignStatus) -> bool {
-    matches!(
-        status,
-        CampaignStatus::Failed | CampaignStatus::Settled
-    )
+    matches!(status, CampaignStatus::Failed | CampaignStatus::Settled)
 }
 
 fn is_active_capacity_campaign(status: &CampaignStatus) -> bool {

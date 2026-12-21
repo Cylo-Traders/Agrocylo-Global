@@ -3,7 +3,7 @@ extern crate std;
 use soroban_sdk::{
     testutils::{Address as _, Ledger, LedgerInfo},
     token::{Client as TokenClient, StellarAssetClient},
-    Address, Env, Vec,
+    Address, Env, String, Vec,
 };
 
 use crate::{
@@ -443,7 +443,14 @@ fn test_mark_harvest_ok() {
     t.client.start_production(&t.farmer, &id);
 
     let farmer_before = balance(&t, &t.farmer);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let c = t.client.get_campaign(&id);
     assert_eq!(c.status, CampaignStatus::Harvested);
@@ -462,7 +469,14 @@ fn test_mark_harvest_invalid_transition_from_funded() {
     t.client.invest(&t.investor1, &id, &10_000); // Funded
     let err = t
         .client
-        .try_mark_harvest(&t.farmer, &t.attester, &id)
+        .try_mark_harvest(
+            &t.farmer,
+            &t.attester,
+            &id,
+            &String::from_str(&t.env, "Maize"),
+            &500,
+            &String::from_str(&t.env, "kg"),
+        )
         .unwrap_err()
         .unwrap();
     assert_eq!(err, EscrowError::CampaignNotInProduction);
@@ -477,7 +491,14 @@ fn test_lifecycle_full_happy_path() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     assert_eq!(t.client.get_campaign(&id).status, CampaignStatus::Harvested);
 }
 
@@ -506,7 +527,14 @@ fn test_second_tranche_brings_total_to_70_percent() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     assert_eq!(t.client.get_campaign(&id).tranche_released, 7_000);
 }
 
@@ -523,7 +551,14 @@ fn test_settle_ok() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     t.client.settle(&t.farmer, &id);
     assert_eq!(t.client.get_campaign(&id).status, CampaignStatus::Settled);
 }
@@ -551,7 +586,14 @@ fn test_investor_claims_returns_after_settlement() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     t.client.settle(&t.farmer, &id);
 
     let before = balance(&t, &t.investor1);
@@ -571,7 +613,14 @@ fn test_proportional_payout_two_investors() {
     t.client.invest(&t.investor1, &id, &6_000);
     t.client.invest(&t.investor2, &id, &4_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     t.client.settle(&t.farmer, &id);
 
     // Pool = 10_000 - 7_000 = 3_000
@@ -590,7 +639,14 @@ fn test_double_claim_rejected() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     t.client.settle(&t.farmer, &id);
     t.client.claim_returns(&t.investor1, &id);
     let err = t
@@ -610,7 +666,14 @@ fn test_non_investor_cannot_claim() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     t.client.settle(&t.farmer, &id);
     let err = t
         .client
@@ -633,7 +696,14 @@ fn test_create_order_ok() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let order_id = t.client.create_order(&t.buyer, &id, &500);
     let o = t.client.get_order(&order_id);
@@ -651,7 +721,14 @@ fn test_confirm_order_adds_to_revenue() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let order_id = t.client.create_order(&t.buyer, &id, &500);
     t.client.confirm_order(&t.buyer, &order_id);
@@ -669,7 +746,14 @@ fn test_confirm_order_only_by_buyer() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let order_id = t.client.create_order(&t.buyer, &id, &500);
     let err = t
@@ -689,7 +773,14 @@ fn test_double_confirm_order_rejected() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let order_id = t.client.create_order(&t.buyer, &id, &500);
     t.client.confirm_order(&t.buyer, &order_id);
@@ -725,7 +816,14 @@ fn test_settlement_includes_order_revenue() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let order_id = t.client.create_order(&t.buyer, &id, &2_000);
     t.client.confirm_order(&t.buyer, &order_id);
@@ -748,7 +846,14 @@ fn test_non_zero_fee_liabilities_match_balance_through_dispute_and_claim() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &future_deadline(&t));
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let fee_before = balance(&t, &t.fee_collector);
     let order_id = t.client.create_order(&t.buyer, &id, &2_000);
@@ -1053,7 +1158,14 @@ fn test_mark_harvest_non_farmer_rejected() {
     t.client.start_production(&t.farmer, &id);
     let err = t
         .client
-        .try_mark_harvest(&t.buyer, &t.attester, &id)
+        .try_mark_harvest(
+            &t.buyer,
+            &t.attester,
+            &id,
+            &String::from_str(&t.env, "Maize"),
+            &500,
+            &String::from_str(&t.env, "kg"),
+        )
         .unwrap_err()
         .unwrap();
     assert_eq!(err, EscrowError::NotFarmer);
@@ -1068,7 +1180,14 @@ fn test_settle_unauthorized_caller_rejected() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     let err = t.client.try_settle(&t.buyer, &id).unwrap_err().unwrap();
     assert_eq!(err, EscrowError::NotAdmin);
 }
@@ -1115,7 +1234,14 @@ fn test_create_order_zero_amount_rejected() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     let err = t
         .client
         .try_create_order(&t.buyer, &id, &0)
@@ -1150,7 +1276,14 @@ fn test_open_dispute_on_already_settled_campaign_rejected() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     t.client.settle(&t.farmer, &id);
     let err = t
         .client
@@ -1181,7 +1314,14 @@ fn test_admin_can_also_settle() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     t.client.settle(&t.admin, &id);
     assert_eq!(t.client.get_campaign(&id).status, CampaignStatus::Settled);
 }
@@ -1220,7 +1360,14 @@ fn test_order_valid_transition_pending_to_confirmed() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let order_id = t.client.create_order(&t.buyer, &id, &500);
     let o_before = t.client.get_order(&order_id);
@@ -1240,7 +1387,14 @@ fn test_cannot_confirm_order_twice() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let order_id = t.client.create_order(&t.buyer, &id, &200);
     t.client.confirm_order(&t.buyer, &order_id);
@@ -1298,7 +1452,14 @@ fn test_campaign_valid_transition_in_production_to_harvested() {
         t.client.get_campaign(&id).status,
         CampaignStatus::InProduction
     );
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     assert_eq!(t.client.get_campaign(&id).status, CampaignStatus::Harvested);
 }
 
@@ -1311,7 +1472,14 @@ fn test_campaign_valid_transition_harvested_to_settled() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     assert_eq!(t.client.get_campaign(&id).status, CampaignStatus::Harvested);
     t.client.settle(&t.farmer, &id);
     assert_eq!(t.client.get_campaign(&id).status, CampaignStatus::Settled);
@@ -1431,7 +1599,14 @@ fn test_cannot_mark_harvest_from_funded() {
     t.client.invest(&t.investor1, &id, &10_000); // → Funded
     let err = t
         .client
-        .try_mark_harvest(&t.farmer, &t.attester, &id)
+        .try_mark_harvest(
+            &t.farmer,
+            &t.attester,
+            &id,
+            &String::from_str(&t.env, "Maize"),
+            &500,
+            &String::from_str(&t.env, "kg"),
+        )
         .unwrap_err()
         .unwrap();
     assert_eq!(err, EscrowError::CampaignNotInProduction);
@@ -1459,7 +1634,14 @@ fn test_cannot_refund_settled_campaign() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     t.client.settle(&t.farmer, &id); // → Settled
     let err = t.client.try_refund(&t.investor1, &id).unwrap_err().unwrap();
     assert_eq!(err, EscrowError::CampaignNotFailed);
@@ -1543,7 +1725,14 @@ fn test_state_persisted_after_mark_harvest() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     let c = t.client.get_campaign(&id);
     assert_eq!(c.status, CampaignStatus::Harvested);
     assert_eq!(c.tranche_released, 7_000);
@@ -1663,7 +1852,14 @@ fn test_order_not_refunded_before_96h() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let order_id = t.client.create_order(&t.buyer, &id, &500);
     let buyer_before = balance(&t, &t.buyer);
@@ -1688,7 +1884,14 @@ fn test_order_refunded_at_exactly_96h() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let order_id = t.client.create_order(&t.buyer, &id, &500);
     let buyer_before = balance(&t, &t.buyer);
@@ -1712,7 +1915,14 @@ fn test_order_refunded_after_96h() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let order_id = t.client.create_order(&t.buyer, &id, &300);
     let buyer_before = balance(&t, &t.buyer);
@@ -1737,7 +1947,14 @@ fn test_order_expiration_idempotent() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let order_id = t.client.create_order(&t.buyer, &id, &400);
     advance_ledger(&t.env, ORDER_EXPIRY_SECS);
@@ -1766,7 +1983,14 @@ fn test_confirmed_order_not_eligible_for_batch_refund() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let order_id = t.client.create_order(&t.buyer, &id, &500);
     t.client.confirm_order(&t.buyer, &order_id); // already confirmed
@@ -1817,7 +2041,14 @@ fn test_error_not_farmer_mark_harvest() {
     t.client.start_production(&t.farmer, &id);
     let err = t
         .client
-        .try_mark_harvest(&t.investor1, &t.attester, &id)
+        .try_mark_harvest(
+            &t.investor1,
+            &t.attester,
+            &id,
+            &String::from_str(&t.env, "Maize"),
+            &500,
+            &String::from_str(&t.env, "kg"),
+        )
         .unwrap_err()
         .unwrap();
     assert_eq!(err, EscrowError::NotFarmer);
@@ -1832,7 +2063,14 @@ fn test_error_not_buyer_confirm_order() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     let order_id = t.client.create_order(&t.buyer, &id, &100);
     let err = t
         .client
@@ -1851,7 +2089,14 @@ fn test_error_not_investor_cannot_claim() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     t.client.settle(&t.farmer, &id);
     // investor2 never invested
     let err = t
@@ -1888,7 +2133,14 @@ fn test_error_not_admin_settle() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     let err = t.client.try_settle(&t.investor1, &id).unwrap_err().unwrap();
     assert_eq!(err, EscrowError::NotAdmin);
 }
@@ -1956,7 +2208,14 @@ fn test_error_campaign_not_in_production_mark_harvest() {
     t.client.invest(&t.investor1, &id, &10_000); // → Funded, not InProduction
     let err = t
         .client
-        .try_mark_harvest(&t.farmer, &t.attester, &id)
+        .try_mark_harvest(
+            &t.farmer,
+            &t.attester,
+            &id,
+            &String::from_str(&t.env, "Maize"),
+            &500,
+            &String::from_str(&t.env, "kg"),
+        )
         .unwrap_err()
         .unwrap();
     assert_eq!(err, EscrowError::CampaignNotInProduction);
@@ -2062,7 +2321,14 @@ fn test_error_order_not_pending_confirm_twice() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     let order_id = t.client.create_order(&t.buyer, &id, &200);
     t.client.confirm_order(&t.buyer, &order_id);
     let err = t
@@ -2140,7 +2406,14 @@ fn test_error_invalid_amount_create_order_zero() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     let err = t
         .client
         .try_create_order(&t.buyer, &id, &0)
@@ -2289,7 +2562,14 @@ fn test_error_already_claimed_returns() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     t.client.settle(&t.farmer, &id);
     t.client.claim_returns(&t.investor1, &id);
     let err = t
@@ -2525,7 +2805,14 @@ fn test_batch_refund_orders_refunds_expired_orders() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let sac = soroban_sdk::token::StellarAssetClient::new(&t.env, &t.token_id);
     let buyer2 = Address::generate(&t.env);
@@ -2562,7 +2849,14 @@ fn test_batch_refund_orders_emits_single_summary_event() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let order_id = t.client.create_order(&t.buyer, &id, &400);
     advance_ledger(&t.env, ORDER_EXPIRY_SECS);
@@ -2585,7 +2879,14 @@ fn test_batch_refund_orders_skips_unexpired_orders() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let order_id = t.client.create_order(&t.buyer, &id, &500);
     let buyer_before = balance(&t, &t.buyer);
@@ -2623,7 +2924,14 @@ fn test_batch_refund_orders_count_and_total_are_correct() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let o1 = t.client.create_order(&t.buyer, &id, &100);
     let o2 = t.client.create_order(&t.buyer, &id, &200);
@@ -2654,7 +2962,14 @@ fn test_reject_confirm_order_after_settlement() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     // Create order before settlement is OK
     let order_id = t.client.create_order(&t.buyer, &id, &2_000);
@@ -2711,7 +3026,14 @@ fn test_confirm_order_before_settlement_allowed() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     // Create and confirm order before settlement
     let order_id = t.client.create_order(&t.buyer, &id, &2_000);
@@ -2761,7 +3083,14 @@ fn test_mark_campaign_failed_from_harvested_proportional_refund() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000); // → Funded
     t.client.start_production(&t.farmer, &id); // 30% → 3_000
-    t.client.mark_harvest(&t.farmer, &t.attester, &id); // +40% → 7_000 total
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    ); // +40% → 7_000 total
 
     // Add some revenue via an order
     let order_id = t.client.create_order(&t.buyer, &id, &2_000);
@@ -2821,7 +3150,14 @@ fn test_order_transitions_to_refunded_on_batch_expiry() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
 
     let order_id = t.client.create_order(&t.buyer, &id, &2_000);
 
@@ -2984,7 +3320,14 @@ fn test_batch_refund_investors_proportional_with_revenue() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id); // 3_000 released
-    t.client.mark_harvest(&t.farmer, &t.attester, &id); // +4_000 = 7_000 total
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    ); // +4_000 = 7_000 total
 
     // Order adds revenue
     let order_id = t.client.create_order(&t.buyer, &id, &2_000);
@@ -3019,7 +3362,14 @@ fn test_tranche_cannot_exceed_max_tranche_bps() {
         .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id); // 3_000 (30%)
-    t.client.mark_harvest(&t.farmer, &t.attester, &id); // +4_000 = 7_000 (70%)
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    ); // +4_000 = 7_000 (70%)
 
     // Verify the campaign at least 30% remains in escrow
     let c = t.client.get_campaign(&id);
@@ -3449,7 +3799,14 @@ fn test_set_attester_admin_allowed_before_governance() {
     let id = campaign_in_production(&t);
 
     t.client.set_attester(&t.admin, &new_attester);
-    t.client.mark_harvest(&t.farmer, &new_attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &new_attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     assert_eq!(t.client.get_campaign(&id).status, CampaignStatus::Harvested);
 }
 
@@ -3467,7 +3824,14 @@ fn test_set_attester_rejects_admin_after_governance() {
         .unwrap();
     assert_eq!(err, EscrowError::NotGoverned);
 
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     assert_eq!(t.client.get_campaign(&id).status, CampaignStatus::Harvested);
 }
 
@@ -3479,7 +3843,14 @@ fn test_set_attester_governance_accepted() {
     let governance = wire_mock_governance(&t);
 
     t.client.set_attester(&governance, &new_attester);
-    t.client.mark_harvest(&t.farmer, &new_attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &new_attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     assert_eq!(t.client.get_campaign(&id).status, CampaignStatus::Harvested);
 }
 
@@ -4100,7 +4471,14 @@ fn fail_via_dispute(t: &TestEnv<'_>, id: u64) {
 }
 
 fn drive_to_settled(t: &TestEnv<'_>, id: u64) {
-    t.client.mark_harvest(&t.farmer, &t.attester, &id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     t.client.settle(&t.farmer, &id);
     assert_eq!(t.client.get_campaign(&id).status, CampaignStatus::Settled);
 }
@@ -4300,7 +4678,14 @@ fn test_1274_interleaved_refunds_and_late_confirmations_isolate_campaigns() {
     assert_eq!(b_after.total_revenue, b_before.total_revenue);
 
     // B still accepts new revenue through the normal lifecycle.
-    t.client.mark_harvest(&t.farmer, &t.attester, &id_b);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id_b,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     t.client.confirm_order(&t.buyer, &b_pending);
     assert!(t.client.get_campaign(&id_b).total_revenue > 0);
 }
@@ -4336,7 +4721,9 @@ mod fee_on_transfer_token_1276 {
     #[contractimpl]
     impl FeeOnTransferToken {
         pub fn init(env: Env, initial_fee_bps: i128) {
-            env.storage().instance().set(&DataKey::FeeBps, &initial_fee_bps);
+            env.storage()
+                .instance()
+                .set(&DataKey::FeeBps, &initial_fee_bps);
         }
 
         pub fn set_fee_bps(env: Env, new_bps: i128) {
@@ -4356,11 +4743,7 @@ mod fee_on_transfer_token_1276 {
 
         pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
             from.require_auth();
-            let fee_bps: i128 = env
-                .storage()
-                .instance()
-                .get(&DataKey::FeeBps)
-                .unwrap_or(0);
+            let fee_bps: i128 = env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0);
             let fee = amount * fee_bps / 10_000;
             let delivered = amount - fee;
 
@@ -4432,9 +4815,7 @@ fn setup_with_fee_token() -> FeeTokenEnv<'static> {
     // Also register a standard SAC so cross-token / cross-campaign
     // isolation tests can run both tokens in the same process.
     let sac_admin = Address::generate(&env);
-    let sac_token_id = env
-        .register_stellar_asset_contract_v2(sac_admin)
-        .address();
+    let sac_token_id = env.register_stellar_asset_contract_v2(sac_admin).address();
     let sac = StellarAssetClient::new(&env, &sac_token_id);
     sac.mint(&investor1, &1_000_000);
     sac.mint(&buyer, &1_000_000);
@@ -4522,8 +4903,14 @@ fn test_1276_rejected_fund_rolls_back_order_and_balances() {
     // No funded flag set, no count incremented.
     let order_after = t.client.get_split_order(&order_id);
     assert_eq!(order_after.funded_count, 0);
-    assert_eq!(order_after.funded.get(t.buyer.clone()).unwrap_or(false), false);
-    assert_eq!(order_after.funded.get(co_buyer.clone()).unwrap_or(false), false);
+    assert_eq!(
+        order_after.funded.get(t.buyer.clone()).unwrap_or(false),
+        false
+    );
+    assert_eq!(
+        order_after.funded.get(co_buyer.clone()).unwrap_or(false),
+        false
+    );
 
     // No tokens moved: the Soroban host rolls back the inner fake-token
     // transfer when the outer entry point returns Err.
@@ -4590,12 +4977,19 @@ fn test_1276_short_delivery_on_fake_token_cannot_subsidise_sac_campaign() {
 
     // Sibling SAC campaign, independently funded and advanced.
     let deadline = t.env.ledger().timestamp() + 7 * 24 * 3600;
-    let sac_campaign =
-        t.client
-            .create_campaign(&t.farmer, &t.sac_token_id, &10_000, &deadline);
+    let sac_campaign = t
+        .client
+        .create_campaign(&t.farmer, &t.sac_token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &sac_campaign, &10_000);
     t.client.start_production(&t.farmer, &sac_campaign);
-    t.client.mark_harvest(&t.farmer, &t.attester, &sac_campaign);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &sac_campaign,
+        &String::from_str(&t.env, "Maize"),
+        &500,
+        &String::from_str(&t.env, "kg"),
+    );
     let sac_order = t.client.create_order(&t.buyer, &sac_campaign, &500);
     t.client.confirm_order(&t.buyer, &sac_order);
 
@@ -4605,12 +4999,21 @@ fn test_1276_short_delivery_on_fake_token_cannot_subsidise_sac_campaign() {
 
     // Trigger a rejection on the fake-token campaign.
     t.fake_client.set_fee_bps(&100);
-    assert!(t.client.try_fund_split_order(&t.buyer, &fake_order).is_err());
+    assert!(t
+        .client
+        .try_fund_split_order(&t.buyer, &fake_order)
+        .is_err());
 
     // SAC campaign accounting and the SAC contract balance are untouched.
     let sac_campaign_after = t.client.get_campaign(&sac_campaign);
-    assert_eq!(sac_campaign_after.total_raised, sac_campaign_snapshot.total_raised);
-    assert_eq!(sac_campaign_after.total_revenue, sac_campaign_snapshot.total_revenue);
+    assert_eq!(
+        sac_campaign_after.total_raised,
+        sac_campaign_snapshot.total_raised
+    );
+    assert_eq!(
+        sac_campaign_after.total_revenue,
+        sac_campaign_snapshot.total_revenue
+    );
     assert_eq!(sac_campaign_after.status, sac_campaign_snapshot.status);
     assert_eq!(
         TokenClient::new(&t.env, &t.sac_token_id).balance(&t.client.address),
@@ -4629,7 +5032,11 @@ fn test_1272_failed_campaign_cannot_reopen_dispute_no_prior_refund() {
     advance_ledger(&t.env, 8 * 24 * 3600);
     t.client.finalize_failed(&id);
 
-    let err = t.client.try_open_dispute(&t.investor1, &id).unwrap_err().unwrap();
+    let err = t
+        .client
+        .try_open_dispute(&t.investor1, &id)
+        .unwrap_err()
+        .unwrap();
     assert_eq!(err, EscrowError::CampaignAlreadyDisputed);
     assert_eq!(t.client.get_campaign(&id).status, CampaignStatus::Failed);
 }
@@ -4647,7 +5054,11 @@ fn test_1272_failed_campaign_cannot_reopen_after_partial_refunds() {
     t.client.finalize_failed(&id);
     t.client.refund(&t.investor1, &id);
 
-    let err = t.client.try_open_dispute(&t.investor2, &id).unwrap_err().unwrap();
+    let err = t
+        .client
+        .try_open_dispute(&t.investor2, &id)
+        .unwrap_err()
+        .unwrap();
     assert_eq!(err, EscrowError::CampaignAlreadyDisputed);
     assert_eq!(t.client.get_campaign(&id).status, CampaignStatus::Failed);
 }
@@ -4664,7 +5075,11 @@ fn test_1272_failed_campaign_cannot_reopen_after_full_refunds() {
     t.client.finalize_failed(&id);
     t.client.refund(&t.investor1, &id);
 
-    let err = t.client.try_open_dispute(&t.investor1, &id).unwrap_err().unwrap();
+    let err = t
+        .client
+        .try_open_dispute(&t.investor1, &id)
+        .unwrap_err()
+        .unwrap();
     assert_eq!(err, EscrowError::CampaignAlreadyDisputed);
     assert_eq!(t.client.get_campaign(&id).status, CampaignStatus::Failed);
 }
@@ -4681,7 +5096,8 @@ fn test_1272_partial_resolution_after_refunds_preserves_second_campaign() {
     t.client.invest(&t.investor1, &a, &10_000);
     t.client.start_production(&t.farmer, &a);
     t.client.open_dispute(&t.investor1, &a);
-    t.client.resolve_dispute(&t.admin, &a, &DisputeResolution::RefundInvestors);
+    t.client
+        .resolve_dispute(&t.admin, &a, &DisputeResolution::RefundInvestors);
     // A is Failed; investor1 claims refund
     let a_refund = t.client.refund(&t.investor1, &a);
     assert_eq!(a_refund, 7_000); // 10k raised - 3k tranche released
@@ -4694,7 +5110,11 @@ fn test_1272_partial_resolution_after_refunds_preserves_second_campaign() {
     let b_balance_before = balance(&t, &t.client.address);
 
     // A is terminal Failed; cannot reopen dispute
-    let err = t.client.try_open_dispute(&t.investor1, &a).unwrap_err().unwrap();
+    let err = t
+        .client
+        .try_open_dispute(&t.investor1, &a)
+        .unwrap_err()
+        .unwrap();
     assert_eq!(err, EscrowError::CampaignAlreadyDisputed);
     assert_eq!(t.client.get_campaign(&a).status, CampaignStatus::Failed);
     assert_eq!(balance(&t, &t.client.address), b_balance_before);
@@ -4727,14 +5147,19 @@ fn test_1272_partial_resolution_bounded_by_unpaid_liabilities_admin() {
 
     // A fails after production, investor1 refunds part of remaining pool
     t.client.open_dispute(&t.farmer, &a);
-    t.client.resolve_dispute(&t.admin, &a, &DisputeResolution::RefundInvestors);
+    t.client
+        .resolve_dispute(&t.admin, &a, &DisputeResolution::RefundInvestors);
     let inv1_refund = t.client.refund(&t.investor1, &a);
     assert!(inv1_refund > 0);
     let contract_before = balance(&t, &t.client.address);
     let farmer_before = balance(&t, &t.farmer);
 
     // A is Failed terminal; cannot reopen
-    let err = t.client.try_open_dispute(&t.admin, &a).unwrap_err().unwrap();
+    let err = t
+        .client
+        .try_open_dispute(&t.admin, &a)
+        .unwrap_err()
+        .unwrap();
     assert_eq!(err, EscrowError::CampaignAlreadyDisputed);
     assert_eq!(balance(&t, &t.client.address), contract_before);
     assert_eq!(balance(&t, &t.farmer), farmer_before);
@@ -4763,7 +5188,8 @@ fn test_1272_arbitrator_quorum_cannot_resolve_terminal_or_drain_other_campaign()
     t.client.invest(&t.investor2, &b, &10_000);
 
     t.client.open_dispute(&t.farmer, &a);
-    t.client.resolve_dispute(&t.admin, &a, &DisputeResolution::RefundInvestors);
+    t.client
+        .resolve_dispute(&t.admin, &a, &DisputeResolution::RefundInvestors);
     let a_refund = t.client.refund(&t.investor1, &a);
     assert_eq!(a_refund, 7_000);
 
@@ -4775,7 +5201,11 @@ fn test_1272_arbitrator_quorum_cannot_resolve_terminal_or_drain_other_campaign()
     t.client.set_arbitrators(&t.admin, &arbs, &2);
 
     let contract_before = balance(&t, &t.client.address);
-    let err = t.client.try_vote_to_resolve(&arb1, &a, &DisputeResolution::Partial(10_000)).unwrap_err().unwrap();
+    let err = t
+        .client
+        .try_vote_to_resolve(&arb1, &a, &DisputeResolution::Partial(10_000))
+        .unwrap_err()
+        .unwrap();
     assert_eq!(err, EscrowError::CampaignNotDisputed);
     assert_eq!(balance(&t, &t.client.address), contract_before);
 
@@ -4788,7 +5218,9 @@ fn test_1272_arbitrator_quorum_cannot_resolve_terminal_or_drain_other_campaign()
 fn test_1275_vote_to_resolve_blocked_while_paused_non_final() {
     let t = setup();
     let deadline = future_deadline(&t);
-    let id = t.client.create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
+    let id = t
+        .client
+        .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
     t.client.open_dispute(&t.farmer, &id);
@@ -4803,7 +5235,11 @@ fn test_1275_vote_to_resolve_blocked_while_paused_non_final() {
     t.client.set_guardian(&t.admin, &t.admin);
     t.client.pause(&t.admin);
 
-    let err = t.client.try_vote_to_resolve(&arb1, &id, &DisputeResolution::RefundInvestors).unwrap_err().unwrap();
+    let err = t
+        .client
+        .try_vote_to_resolve(&arb1, &id, &DisputeResolution::RefundInvestors)
+        .unwrap_err()
+        .unwrap();
     assert_eq!(err, EscrowError::ContractPaused);
     assert_eq!(t.client.get_campaign(&id).status, CampaignStatus::Disputed);
 }
@@ -4812,7 +5248,9 @@ fn test_1275_vote_to_resolve_blocked_while_paused_non_final() {
 fn test_1275_quorum_vote_cannot_finalize_while_paused_and_works_after_unpause() {
     let t = setup();
     let deadline = future_deadline(&t);
-    let id = t.client.create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
+    let id = t
+        .client
+        .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
     t.client.open_dispute(&t.farmer, &id);
@@ -4826,14 +5264,20 @@ fn test_1275_quorum_vote_cannot_finalize_while_paused_and_works_after_unpause() 
 
     t.client.set_guardian(&t.admin, &t.admin);
     t.client.pause(&t.admin);
-    let err = t.client.try_vote_to_resolve(&arb1, &id, &DisputeResolution::FullPayoutToInvestors).unwrap_err().unwrap();
+    let err = t
+        .client
+        .try_vote_to_resolve(&arb1, &id, &DisputeResolution::FullPayoutToInvestors)
+        .unwrap_err()
+        .unwrap();
     assert_eq!(err, EscrowError::ContractPaused);
     assert_eq!(t.client.get_campaign(&id).status, CampaignStatus::Disputed);
 
     t.client.unpause(&t.admin);
-    t.client.vote_to_resolve(&arb1, &id, &DisputeResolution::FullPayoutToInvestors);
+    t.client
+        .vote_to_resolve(&arb1, &id, &DisputeResolution::FullPayoutToInvestors);
     assert_eq!(t.client.get_campaign(&id).status, CampaignStatus::Disputed);
-    t.client.vote_to_resolve(&arb2, &id, &DisputeResolution::FullPayoutToInvestors);
+    t.client
+        .vote_to_resolve(&arb2, &id, &DisputeResolution::FullPayoutToInvestors);
     assert_eq!(t.client.get_campaign(&id).status, CampaignStatus::Settled);
 }
 
@@ -4841,7 +5285,9 @@ fn test_1275_quorum_vote_cannot_finalize_while_paused_and_works_after_unpause() 
 fn test_1275_paused_vote_preserves_balances_for_partial_resolution() {
     let t = setup();
     let deadline = future_deadline(&t);
-    let id = t.client.create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
+    let id = t
+        .client
+        .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
     t.client.invest(&t.investor1, &id, &10_000);
     t.client.start_production(&t.farmer, &id);
     t.client.open_dispute(&t.farmer, &id);
@@ -4857,7 +5303,11 @@ fn test_1275_paused_vote_preserves_balances_for_partial_resolution() {
     let contract_before = balance(&t, &t.client.address);
     t.client.set_guardian(&t.admin, &t.admin);
     t.client.pause(&t.admin);
-    let err = t.client.try_vote_to_resolve(&arb1, &id, &DisputeResolution::Partial(5000)).unwrap_err().unwrap();
+    let err = t
+        .client
+        .try_vote_to_resolve(&arb1, &id, &DisputeResolution::Partial(5000))
+        .unwrap_err()
+        .unwrap();
     assert_eq!(err, EscrowError::ContractPaused);
     assert_eq!(balance(&t, &t.farmer), farmer_before);
     assert_eq!(balance(&t, &t.client.address), contract_before);
@@ -4868,10 +5318,17 @@ fn test_1275_paused_vote_preserves_balances_for_partial_resolution() {
 fn test_1286_campaign_value_cap_enforced() {
     let t = setup();
     let deadline = future_deadline(&t);
-    t.client.set_campaign_value_cap(&t.admin, &t.token_id, &5_000);
-    let ok = t.client.create_campaign(&t.farmer, &t.token_id, &5_000, &deadline);
+    t.client
+        .set_campaign_value_cap(&t.admin, &t.token_id, &5_000);
+    let ok = t
+        .client
+        .create_campaign(&t.farmer, &t.token_id, &5_000, &deadline);
     assert_eq!(t.client.get_campaign(&ok).target_amount, 5_000);
-    let err = t.client.try_create_campaign(&t.farmer, &t.token_id, &5_001, &deadline).unwrap_err().unwrap();
+    let err = t
+        .client
+        .try_create_campaign(&t.farmer, &t.token_id, &5_001, &deadline)
+        .unwrap_err()
+        .unwrap();
     assert_eq!(err, EscrowError::InvalidAmount);
 }
 
@@ -4880,15 +5337,23 @@ fn test_1286_active_campaign_limit_released_on_terminal() {
     let t = setup();
     let deadline = future_deadline(&t);
     t.client.set_max_active_campaigns(&t.admin, &1);
-    let id = t.client.create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
-    let err = t.client.try_create_campaign(&t.farmer, &t.token_id, &10_000, &deadline).unwrap_err().unwrap();
+    let id = t
+        .client
+        .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline);
+    let err = t
+        .client
+        .try_create_campaign(&t.farmer, &t.token_id, &10_000, &deadline)
+        .unwrap_err()
+        .unwrap();
     assert_eq!(err, EscrowError::InvalidAmount);
     t.client.invest(&t.investor1, &id, &1_000);
     advance_ledger(&t.env, 8 * 24 * 3600);
     t.client.finalize_failed(&id);
     assert_eq!(t.client.get_active_campaign_count(), 0);
     let deadline2 = t.env.ledger().timestamp() + 7 * 24 * 3600;
-    let id2 = t.client.create_campaign(&t.farmer, &t.token_id, &10_000, &deadline2);
+    let id2 = t
+        .client
+        .create_campaign(&t.farmer, &t.token_id, &10_000, &deadline2);
     assert!(id2 > id);
 }
 
@@ -4943,4 +5408,149 @@ fn test_refundable_amount_matches_refund_after_prior_investor_claims() {
     assert_eq!(view2, 2_800);
     let claimed2 = t.client.refund(&t.investor2, &id);
     assert_eq!(claimed2, view2);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1636: explicit harvest crop, quantity, and unit in provenance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_mark_harvest_records_explicit_crop_quantity_and_unit_in_registry() {
+    let t = setup();
+
+    // Wire real registry contract.
+    let registry_id = t.env.register(registry::RegistryContract, ());
+    let registry_client = registry::RegistryContractClient::new(&t.env, &registry_id);
+    let dummy_escrow = Address::generate(&t.env);
+    registry_client.initialize(&t.admin, &dummy_escrow, &t.client.address);
+    t.client.set_registry_contract(&t.admin, &registry_id);
+    registry_client.register_farmer(&t.farmer);
+
+    // Fund campaign with 100_000 token base units (distinct from harvested produce).
+    let funding_amount: i128 = 100_000;
+    let id = t.client.create_campaign(
+        &t.farmer,
+        &t.token_id,
+        &funding_amount,
+        &future_deadline(&t),
+    );
+    t.client.invest(&t.investor1, &id, &funding_amount);
+    t.client.start_production(&t.farmer, &id);
+
+    let crop = String::from_str(&t.env, "Organic Maize");
+    let harvest_quantity: i128 = 2_750;
+    let harvest_unit = String::from_str(&t.env, "kg");
+    let expected_ts = t.env.ledger().timestamp();
+
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &id,
+        &crop,
+        &harvest_quantity,
+        &harvest_unit,
+    );
+
+    // Campaign funding amount remains separate from harvested produce quantity.
+    let campaign = t.client.get_campaign(&id);
+    assert_eq!(campaign.status, CampaignStatus::Harvested);
+    assert_eq!(campaign.total_raised, funding_amount);
+
+    // Production escrow records exact harvest facts.
+    let harvest = t
+        .client
+        .get_harvest(&id)
+        .expect("harvest metadata should be stored");
+    assert_eq!(harvest.crop, crop);
+    assert_eq!(harvest.quantity, harvest_quantity);
+    assert_eq!(harvest.unit, harvest_unit);
+    assert_eq!(harvest.harvest_date, expected_ts);
+
+    // Registry batch reflects supplied harvest facts — NOT funding token base units.
+    let batch_id = t
+        .client
+        .get_campaign_batch_id(&id)
+        .expect("registry batch_id should be recorded");
+    let batch = registry_client
+        .get_batch(&batch_id)
+        .expect("registry batch should exist");
+    assert_eq!(batch.campaign_id, id);
+    assert_eq!(batch.farmer, t.farmer);
+    assert_eq!(batch.crop, crop);
+    assert_eq!(batch.quantity, harvest_quantity);
+    assert_ne!(batch.quantity, funding_amount);
+    assert_eq!(batch.unit, harvest_unit);
+    assert_eq!(batch.harvest_date, expected_ts);
+
+    // Confirming an order links it to this harvest batch with full metadata.
+    let order_id = t.client.create_order(&t.buyer, &id, &5_000);
+    t.client.confirm_order(&t.buyer, &order_id);
+    let history = registry_client.get_batch_history(&order_id);
+    assert_eq!(history.len(), 1);
+    let linked = history.get(0).unwrap();
+    assert_eq!(linked.batch_id, batch_id);
+    assert_eq!(linked.crop, crop);
+    assert_eq!(linked.quantity, harvest_quantity);
+    assert_eq!(linked.unit, harvest_unit);
+}
+
+#[test]
+fn test_mark_harvest_rejects_invalid_harvest_provenance_inputs() {
+    let t = setup();
+
+    let registry_id = t.env.register(registry::RegistryContract, ());
+    let registry_client = registry::RegistryContractClient::new(&t.env, &registry_id);
+    let dummy_escrow = Address::generate(&t.env);
+    registry_client.initialize(&t.admin, &dummy_escrow, &t.client.address);
+    t.client.set_registry_contract(&t.admin, &registry_id);
+    registry_client.register_farmer(&t.farmer);
+
+    let id = t
+        .client
+        .create_campaign(&t.farmer, &t.token_id, &10_000, &future_deadline(&t));
+    t.client.invest(&t.investor1, &id, &10_000);
+    t.client.start_production(&t.farmer, &id);
+    let farmer_balance_before = balance(&t, &t.farmer);
+
+    let valid_crop = String::from_str(&t.env, "Cassava");
+    let valid_unit = String::from_str(&t.env, "tonnes");
+    let too_long_crop = String::from_str(
+        &t.env,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    let too_long_unit = String::from_str(&t.env, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+    let invalid_cases = [
+        (valid_crop.clone(), 0i128, valid_unit.clone()),
+        (valid_crop.clone(), -25i128, valid_unit.clone()),
+        (String::from_str(&t.env, ""), 100i128, valid_unit.clone()),
+        (String::from_str(&t.env, "   "), 100i128, valid_unit.clone()),
+        (too_long_crop, 100i128, valid_unit.clone()),
+        (valid_crop.clone(), 100i128, String::from_str(&t.env, "")),
+        (
+            valid_crop.clone(),
+            100i128,
+            String::from_str(&t.env, " \t "),
+        ),
+        (valid_crop.clone(), 100i128, too_long_unit),
+    ];
+
+    for (crop, qty, unit) in invalid_cases {
+        let err = t
+            .client
+            .try_mark_harvest(&t.farmer, &t.attester, &id, &crop, &qty, &unit)
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(err, EscrowError::InvalidAmount);
+    }
+
+    // Campaign status, tranche balance, harvest storage, and registry remain untouched.
+    assert_eq!(
+        t.client.get_campaign(&id).status,
+        CampaignStatus::InProduction
+    );
+    assert_eq!(balance(&t, &t.farmer), farmer_balance_before);
+    assert!(t.client.get_harvest(&id).is_none());
+    assert!(t.client.get_campaign_batch_id(&id).is_none());
+    assert!(registry_client.get_batch(&1).is_none());
 }

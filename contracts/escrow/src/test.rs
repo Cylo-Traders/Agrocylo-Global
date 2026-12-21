@@ -1992,9 +1992,10 @@ fn test_resolve_dispute_blocked_while_paused() {
 
     let governance = pause_escrow(&env, &client, &admin);
 
-    let result = client
-        .mock_all_auths()
-        .try_resolve_dispute(&admin, &order_id, &DisputeResolution::Refund);
+    let result =
+        client
+            .mock_all_auths()
+            .try_resolve_dispute(&admin, &order_id, &DisputeResolution::Refund);
     assert_eq!(result.unwrap_err().unwrap(), EscrowError::ContractPaused);
     assert_eq!(
         client.get_order_details(&order_id).status,
@@ -2074,11 +2075,10 @@ fn test_vote_to_resolve_blocked_while_paused() {
 
     let governance = pause_escrow(&env, &client, &admin);
 
-    let result = client.mock_all_auths().try_vote_to_resolve(
-        &a1,
-        &order_id,
-        &DisputeResolution::Release,
-    );
+    let result =
+        client
+            .mock_all_auths()
+            .try_vote_to_resolve(&a1, &order_id, &DisputeResolution::Release);
     assert_eq!(result.unwrap_err().unwrap(), EscrowError::ContractPaused);
     assert_eq!(
         client.get_order_details(&order_id).status,
@@ -2095,4 +2095,547 @@ fn test_vote_to_resolve_blocked_while_paused() {
         client.get_order_details(&order_id).status,
         OrderStatus::Completed
     );
+}
+
+// ---------------------------------------------------------------------------
+// Issues #1633, #1634, #1635: order-index getters, TTL maintenance, and
+// bounded resumable migration
+// ---------------------------------------------------------------------------
+
+fn configure_ttl_ledger(env: &Env, sequence_number: u32, min_persistent_entry_ttl: u32) {
+    env.ledger().set(soroban_sdk::testutils::LedgerInfo {
+        timestamp: 1_000_000,
+        protocol_version: 22,
+        sequence_number,
+        network_id: Default::default(),
+        base_reserve: 10,
+        min_temp_entry_ttl: 16,
+        min_persistent_entry_ttl,
+        max_entry_ttl: 1_000_000,
+    });
+}
+
+fn setup_ttl_test(
+    min_persistent_entry_ttl: u32,
+) -> (
+    Env,
+    EscrowContractClient<'static>,
+    Address,
+    Address,
+    token::Client<'static>,
+    Address,
+    Address,
+) {
+    let env = Env::default();
+    env.mock_all_auths();
+    configure_ttl_ledger(&env, 100, min_persistent_entry_ttl);
+
+    let admin = Address::generate(&env);
+    let fee_collector = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    let farmer = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+
+    let xlm_contract = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let xlm_address = xlm_contract.address();
+    let xlm_client = token::Client::new(&env, &xlm_address);
+    token::StellarAssetClient::new(&env, &xlm_address).mint(&buyer, &10_000);
+
+    let usdc_address = env
+        .register_stellar_asset_contract_v2(token_admin)
+        .address();
+
+    let contract_id = env.register(EscrowContract, ());
+    let client = EscrowContractClient::new(&env, &contract_id);
+
+    let mut supported_tokens = Vec::new(&env);
+    supported_tokens.push_back(xlm_address);
+    supported_tokens.push_back(usdc_address);
+    client.initialize(&admin, &fee_collector, &supported_tokens);
+
+    (env, client, buyer, farmer, xlm_client, admin, contract_id)
+}
+
+#[test]
+fn test_legacy_getters_cover_unmigrated_migrated_and_new_orders() {
+    let (env, client, buyer, farmer, _, token, _, admin, _, contract_id) = setup_test();
+
+    // Seed pre-upgrade legacy BuyerOrders and FarmerOrders vectors.
+    let mut legacy_buyer = Vec::new(&env);
+    legacy_buyer.push_back(100u64);
+    legacy_buyer.push_back(101u64);
+    let mut legacy_farmer = Vec::new(&env);
+    legacy_farmer.push_back(200u64);
+    legacy_farmer.push_back(201u64);
+    env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::BuyerOrders(buyer.clone()), &legacy_buyer);
+        env.storage()
+            .persistent()
+            .set(&DataKey::FarmerOrders(farmer.clone()), &legacy_farmer);
+    });
+
+    // Record two new orders via the indexed write path before migration.
+    let new1 = client
+        .mock_all_auths()
+        .create_order(&buyer, &farmer, &token.address, &500);
+    let new2 = client
+        .mock_all_auths()
+        .create_order(&buyer, &farmer, &token.address, &300);
+
+    // Before migration, legacy getters include both legacy and newly indexed orders.
+    let buyer_before = client.get_orders_by_buyer(&buyer);
+    assert_eq!(buyer_before.len(), 4);
+    assert_eq!(buyer_before.get(0).unwrap(), 100);
+    assert_eq!(buyer_before.get(1).unwrap(), 101);
+    assert_eq!(buyer_before.get(2).unwrap(), new1);
+    assert_eq!(buyer_before.get(3).unwrap(), new2);
+
+    let farmer_before = client.get_orders_by_farmer(&farmer);
+    assert_eq!(farmer_before.len(), 4);
+    assert_eq!(farmer_before.get(0).unwrap(), 200);
+    assert_eq!(farmer_before.get(1).unwrap(), 201);
+    assert_eq!(farmer_before.get(2).unwrap(), new1);
+    assert_eq!(farmer_before.get(3).unwrap(), new2);
+
+    // Run migration to completion for both buyer and farmer.
+    while client
+        .mock_all_auths()
+        .migrate_order_indexes(&admin, &buyer, &true, &50)
+        > 0
+    {}
+    while client
+        .mock_all_auths()
+        .migrate_order_indexes(&admin, &farmer, &false, &50)
+        > 0
+    {}
+
+    // After migration, legacy and paged getters match identically.
+    assert_eq!(client.get_orders_by_buyer(&buyer), buyer_before);
+    assert_eq!(
+        client.get_orders_by_buyer_page(&buyer, &0, &50),
+        buyer_before
+    );
+    assert_eq!(client.get_orders_by_farmer(&farmer), farmer_before);
+    assert_eq!(
+        client.get_orders_by_farmer_page(&farmer, &0, &50),
+        farmer_before
+    );
+
+    // A post-migration order is immediately visible through both legacy and paged getters.
+    let new3 = client
+        .mock_all_auths()
+        .create_order(&buyer, &farmer, &token.address, &200);
+    let buyer_after = client.get_orders_by_buyer(&buyer);
+    assert_eq!(buyer_after.len(), 5);
+    assert_eq!(buyer_after.get(4).unwrap(), new3);
+    assert_eq!(
+        client.get_orders_by_buyer_page(&buyer, &0, &50),
+        buyer_after
+    );
+    let farmer_after = client.get_orders_by_farmer(&farmer);
+    assert_eq!(farmer_after.len(), 5);
+    assert_eq!(farmer_after.get(4).unwrap(), new3);
+    assert_eq!(
+        client.get_orders_by_farmer_page(&farmer, &0, &50),
+        farmer_after
+    );
+}
+
+#[test]
+fn test_order_index_counters_survive_ttl_expiry_on_normal_writes() {
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    // Use min_persistent_entry_ttl = 500 (< TTL_THRESHOLD = 1000) so any key
+    // that forgets to call extend_ttl expires after 500 ledgers, while keys
+    // following the contract TTL policy extend to TTL_EXTEND_TO (100,000).
+    let min_ttl = 500;
+    let (env, client, buyer, farmer, token, _, contract_id) = setup_ttl_test(min_ttl);
+
+    let id1 = client.create_order(&buyer, &farmer, &token.address, &500);
+    let id2 = client.create_order(&buyer, &farmer, &token.address, &300);
+
+    // Confirm both index entries and count keys were extended to TTL_EXTEND_TO.
+    env.as_contract(&contract_id, || {
+        let persistent = env.storage().persistent();
+        assert_eq!(
+            persistent.get_ttl(&DataKey::BuyerOrderCount(buyer.clone())),
+            TTL_EXTEND_TO
+        );
+        assert_eq!(
+            persistent.get_ttl(&DataKey::FarmerOrderCount(farmer.clone())),
+            TTL_EXTEND_TO
+        );
+        assert_eq!(
+            persistent.get_ttl(&DataKey::BuyerOrderAt(buyer.clone(), 0)),
+            TTL_EXTEND_TO
+        );
+        assert_eq!(
+            persistent.get_ttl(&DataKey::FarmerOrderAt(farmer.clone(), 0)),
+            TTL_EXTEND_TO
+        );
+    });
+
+    // Advance far past min_persistent_entry_ttl (500) but within TTL_EXTEND_TO (100,000).
+    // Extend SAC token TTL so the token transfer in order 3 succeeds after the jump.
+    env.as_contract(&token.address, || {
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+    });
+    configure_ttl_ledger(&env, 50_100, min_ttl);
+
+    // Both paged and legacy getters must still see both orders (counts did not expire).
+    let buyer_page = client.get_orders_by_buyer_page(&buyer, &0, &50);
+    assert_eq!(buyer_page.len(), 2);
+    assert_eq!(buyer_page.get(0).unwrap(), id1);
+    assert_eq!(buyer_page.get(1).unwrap(), id2);
+
+    let farmer_page = client.get_orders_by_farmer_page(&farmer, &0, &50);
+    assert_eq!(farmer_page.len(), 2);
+    assert_eq!(farmer_page.get(0).unwrap(), id1);
+    assert_eq!(farmer_page.get(1).unwrap(), id2);
+
+    // Advance close to TTL_EXTEND_TO (remaining TTL = 500 < TTL_THRESHOLD = 1000) and
+    // invoke read-only getters: reads must refresh TTL on counters and entries.
+    configure_ttl_ledger(&env, 99_600, min_ttl);
+    assert_eq!(client.get_orders_by_buyer_page(&buyer, &0, &50).len(), 2);
+    assert_eq!(client.get_orders_by_farmer_page(&farmer, &0, &50).len(), 2);
+    env.as_contract(&contract_id, || {
+        let persistent = env.storage().persistent();
+        assert_eq!(
+            persistent.get_ttl(&DataKey::BuyerOrderCount(buyer.clone())),
+            TTL_EXTEND_TO
+        );
+        assert_eq!(
+            persistent.get_ttl(&DataKey::FarmerOrderCount(farmer.clone())),
+            TTL_EXTEND_TO
+        );
+    });
+
+    // Advance past the original 100,100 expiration; refreshed entries and counts survive.
+    configure_ttl_ledger(&env, 120_000, min_ttl);
+    let buyer_surviving = client.get_orders_by_buyer_page(&buyer, &0, &50);
+    assert_eq!(buyer_surviving.len(), 2);
+    assert_eq!(buyer_surviving.get(0).unwrap(), id1);
+    assert_eq!(buyer_surviving.get(1).unwrap(), id2);
+    assert_eq!(client.get_orders_by_farmer(&farmer).len(), 2);
+
+    // Recording a new order after the original TTL horizon appends at index 2
+    // instead of restarting at index 0 and overwriting older records.
+    let token_admin = Address::generate(&env);
+    let fresh_token = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let fresh_token2 = env.register_stellar_asset_contract_v2(token_admin);
+    token::StellarAssetClient::new(&env, &fresh_token.address()).mint(&buyer, &10_000);
+    let mut new_tokens = Vec::new(&env);
+    new_tokens.push_back(fresh_token.address());
+    new_tokens.push_back(fresh_token2.address());
+    let admin = client.get_admin();
+    client.set_supported_tokens(&admin, &new_tokens);
+
+    let id3 = client.create_order(&buyer, &farmer, &fresh_token.address(), &400);
+    let buyer_all = client.get_orders_by_buyer_page(&buyer, &0, &50);
+    assert_eq!(buyer_all.len(), 3);
+    assert_eq!(buyer_all.get(0).unwrap(), id1);
+    assert_eq!(buyer_all.get(1).unwrap(), id2);
+    assert_eq!(buyer_all.get(2).unwrap(), id3);
+}
+
+#[test]
+fn test_migration_state_and_entries_survive_ttl_expiry() {
+    use soroban_sdk::testutils::storage::Persistent as _;
+
+    let min_ttl = 500;
+    let (env, client, buyer, farmer, token, admin, contract_id) = setup_ttl_test(min_ttl);
+
+    // Seed legacy vectors with 6 orders each plus 2 pre-migration indexed orders.
+    let mut legacy_buyer = Vec::new(&env);
+    let mut legacy_farmer = Vec::new(&env);
+    for i in 1..=6u64 {
+        legacy_buyer.push_back(100 + i);
+        legacy_farmer.push_back(200 + i);
+    }
+    env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::BuyerOrders(buyer.clone()), &legacy_buyer);
+        env.storage()
+            .persistent()
+            .set(&DataKey::FarmerOrders(farmer.clone()), &legacy_farmer);
+    });
+
+    let new1 = client.create_order(&buyer, &farmer, &token.address, &500);
+    let new2 = client.create_order(&buyer, &farmer, &token.address, &300);
+
+    // Run Batch 1 (limit = 3): shifts 2 pre-migration entries and copies 1 legacy entry,
+    // leaving a persistent cursor.
+    assert_eq!(client.migrate_order_indexes(&admin, &buyer, &true, &3), 3);
+    assert_eq!(client.migrate_order_indexes(&admin, &farmer, &false, &3), 3);
+
+    // Verify cursor, count, legacy vector, and written entries all received TTL extension.
+    env.as_contract(&contract_id, || {
+        let persistent = env.storage().persistent();
+        assert_eq!(
+            persistent.get_ttl(&DataKey::BuyerOrderMigrationCursor(buyer.clone())),
+            TTL_EXTEND_TO
+        );
+        assert_eq!(
+            persistent.get_ttl(&DataKey::FarmerOrderMigrationCursor(farmer.clone())),
+            TTL_EXTEND_TO
+        );
+        assert_eq!(
+            persistent.get_ttl(&DataKey::BuyerOrderCount(buyer.clone())),
+            TTL_EXTEND_TO
+        );
+        assert_eq!(
+            persistent.get_ttl(&DataKey::BuyerOrders(buyer.clone())),
+            TTL_EXTEND_TO
+        );
+        assert_eq!(
+            persistent.get_ttl(&DataKey::BuyerOrderAt(buyer.clone(), 0)),
+            TTL_EXTEND_TO
+        );
+    });
+
+    // Advance far past min_persistent_entry_ttl (500) — cursor, count, legacy vec,
+    // and migrated entries must all survive.
+    configure_ttl_ledger(&env, 50_100, min_ttl);
+    assert_eq!(client.migrate_order_indexes(&admin, &buyer, &true, &3), 3);
+    assert_eq!(client.migrate_order_indexes(&admin, &farmer, &false, &3), 3);
+
+    // Advance close to TTL threshold (remaining TTL = 500 < 1000), finish migration,
+    // and read the migrated pages so earlier-batch entries refresh their TTL as well.
+    configure_ttl_ledger(&env, 99_600, min_ttl);
+    assert_eq!(client.migrate_order_indexes(&admin, &buyer, &true, &3), 2);
+    assert_eq!(client.migrate_order_indexes(&admin, &farmer, &false, &3), 2);
+    assert_eq!(client.get_orders_by_buyer_page(&buyer, &0, &50).len(), 8);
+    assert_eq!(client.get_orders_by_farmer_page(&farmer, &0, &50).len(), 8);
+
+    // Verify completion marker and count key received TTL extension upon completion.
+    env.as_contract(&contract_id, || {
+        let persistent = env.storage().persistent();
+        assert_eq!(
+            persistent.get_ttl(&DataKey::BuyerOrderMigrationDone(buyer.clone())),
+            TTL_EXTEND_TO
+        );
+        assert_eq!(
+            persistent.get_ttl(&DataKey::FarmerOrderMigrationDone(farmer.clone())),
+            TTL_EXTEND_TO
+        );
+        assert_eq!(
+            persistent.get_ttl(&DataKey::BuyerOrderCount(buyer.clone())),
+            TTL_EXTEND_TO
+        );
+        assert_eq!(
+            persistent.get_ttl(&DataKey::FarmerOrderCount(farmer.clone())),
+            TTL_EXTEND_TO
+        );
+    });
+
+    // Advance 50,000 ledgers after completion (past original 100,100 and far past min_ttl).
+    // Completion markers, counts, and migrated entries must all survive.
+    configure_ttl_ledger(&env, 150_000, min_ttl);
+    assert_eq!(client.migrate_order_indexes(&admin, &buyer, &true, &50), 0);
+    assert_eq!(
+        client.migrate_order_indexes(&admin, &farmer, &false, &50),
+        0
+    );
+
+    let buyer_orders = client.get_orders_by_buyer_page(&buyer, &0, &50);
+    assert_eq!(buyer_orders.len(), 8);
+    for i in 0..6u32 {
+        assert_eq!(buyer_orders.get(i).unwrap(), 101 + i as u64);
+    }
+    assert_eq!(buyer_orders.get(6).unwrap(), new1);
+    assert_eq!(buyer_orders.get(7).unwrap(), new2);
+
+    let farmer_orders = client.get_orders_by_farmer_page(&farmer, &0, &50);
+    assert_eq!(farmer_orders.len(), 8);
+    for i in 0..6u32 {
+        assert_eq!(farmer_orders.get(i).unwrap(), 201 + i as u64);
+    }
+    assert_eq!(farmer_orders.get(6).unwrap(), new1);
+    assert_eq!(farmer_orders.get(7).unwrap(), new2);
+}
+
+#[test]
+fn test_migrate_order_indexes_resumable_multi_batch_and_interleaved_writes() {
+    let (env, client, buyer, farmer, _, token, _, admin, _, contract_id) = setup_test();
+
+    // Seed 3 legacy entries, then create 4 pre-migration indexed orders (N > L
+    // exercises overlapping shift source and destination ranges).
+    let mut legacy = Vec::new(&env);
+    legacy.push_back(10u64);
+    legacy.push_back(20u64);
+    legacy.push_back(30u64);
+    env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::BuyerOrders(buyer.clone()), &legacy);
+    });
+
+    let mut expected = Vec::new(&env);
+    expected.push_back(10u64);
+    expected.push_back(20u64);
+    expected.push_back(30u64);
+    for _ in 0..4 {
+        let id = client
+            .mock_all_auths()
+            .create_order(&buyer, &farmer, &token.address, &100);
+        expected.push_back(id);
+    }
+
+    // Zero batch size is rejected.
+    let zero_err = client
+        .mock_all_auths()
+        .try_migrate_order_indexes(&admin, &buyer, &true, &0)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(zero_err, EscrowError::AmountMustBePositive);
+
+    // Unauthorized caller is rejected.
+    let unauth_err = client
+        .mock_all_auths()
+        .try_migrate_order_indexes(&buyer, &buyer, &true, &2)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(unauth_err, EscrowError::NotAdmin);
+
+    // Batch 1 (limit = 2): shifts 2 of the 4 pre-migration entries.
+    assert_eq!(
+        client
+            .mock_all_auths()
+            .migrate_order_indexes(&admin, &buyer, &true, &2),
+        2
+    );
+    // Mid-migration reads are already complete and duplicate-free.
+    assert_eq!(client.get_orders_by_buyer(&buyer), expected);
+    assert_eq!(client.get_orders_by_buyer_page(&buyer, &0, &50), expected);
+
+    // Interleave a new order write during Phase 1 (shifting).
+    let mid1 = client
+        .mock_all_auths()
+        .create_order(&buyer, &farmer, &token.address, &100);
+    expected.push_back(mid1);
+    assert_eq!(client.get_orders_by_buyer(&buyer), expected);
+    assert_eq!(client.get_orders_by_buyer_page(&buyer, &0, &50), expected);
+
+    // Batch 2 (limit = 2): finishes shifting the remaining 2 pre-migration entries.
+    assert_eq!(
+        client
+            .mock_all_auths()
+            .migrate_order_indexes(&admin, &buyer, &true, &2),
+        2
+    );
+
+    // Interleave another new order write between Phase 1 and Phase 2.
+    let mid2 = client
+        .mock_all_auths()
+        .create_order(&buyer, &farmer, &token.address, &100);
+    expected.push_back(mid2);
+
+    // Batch 3 (limit = 2): copies legacy[0..2].
+    assert_eq!(
+        client
+            .mock_all_auths()
+            .migrate_order_indexes(&admin, &buyer, &true, &2),
+        2
+    );
+    assert_eq!(client.get_orders_by_buyer(&buyer), expected);
+    assert_eq!(client.get_orders_by_buyer_page(&buyer, &0, &50), expected);
+
+    // Batch 4 (limit = 2): copies legacy[2] and completes migration.
+    assert_eq!(
+        client
+            .mock_all_auths()
+            .migrate_order_indexes(&admin, &buyer, &true, &2),
+        1
+    );
+
+    // Subsequent call is an idempotent no-op.
+    assert_eq!(
+        client
+            .mock_all_auths()
+            .migrate_order_indexes(&admin, &buyer, &true, &2),
+        0
+    );
+
+    // Final indexed history has exact chronological order with zero gaps or duplicates.
+    assert_eq!(client.get_orders_by_buyer(&buyer), expected);
+    assert_eq!(client.get_orders_by_buyer_page(&buyer, &0, &50), expected);
+    assert_eq!(expected.len(), 9);
+}
+
+#[test]
+fn test_migrate_order_indexes_large_history_within_resource_limits() {
+    let (env, client, buyer, farmer, _, token, _, admin, _, contract_id) = setup_test();
+
+    // Mint enough balance for 20 pre-migration orders.
+    let legacy_count: u64 = 250;
+    let pre_new_count: u64 = 20;
+
+    let mut legacy = Vec::new(&env);
+    for i in 1..=legacy_count {
+        legacy.push_back(10_000 + i);
+    }
+    env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::BuyerOrders(buyer.clone()), &legacy);
+    });
+
+    let mut pre_new_ids = Vec::new(&env);
+    for _ in 0..pre_new_count {
+        let id = client
+            .mock_all_auths()
+            .create_order(&buyer, &farmer, &token.address, &10);
+        pre_new_ids.push_back(id);
+    }
+
+    // Request a limit larger than MAX_MIGRATION_BATCH (100 > 50); each call must
+    // still cap work at MAX_MIGRATION_BATCH and stay within default Soroban budget.
+    let mut batches = 0u32;
+    let mut total_processed = 0u64;
+    loop {
+        env.cost_estimate().budget().reset_default();
+        let processed = client
+            .mock_all_auths()
+            .migrate_order_indexes(&admin, &buyer, &true, &100);
+        assert!(
+            processed <= MAX_MIGRATION_BATCH as u64,
+            "single batch exceeded MAX_MIGRATION_BATCH: {processed}"
+        );
+        if processed == 0 {
+            break;
+        }
+        total_processed += processed;
+        batches += 1;
+    }
+
+    assert_eq!(total_processed, legacy_count + pre_new_count);
+    assert_eq!(batches, 6); // ceil(270 / 50) == 6 bounded batches
+
+    // Verify every single entry across all pages (270 total) in exact order.
+    let total_expected = legacy_count + pre_new_count;
+    let mut collected = Vec::new(&env);
+    let mut start = 0u64;
+    while start < total_expected {
+        let page = client.get_orders_by_buyer_page(&buyer, &start, &50);
+        assert!(!page.is_empty());
+        for id in page.iter() {
+            collected.push_back(id);
+        }
+        start += page.len() as u64;
+    }
+    assert_eq!(collected.len() as u64, total_expected);
+    for i in 0..legacy_count {
+        assert_eq!(collected.get(i as u32).unwrap(), 10_001 + i);
+    }
+    for i in 0..pre_new_count {
+        assert_eq!(
+            collected.get((legacy_count + i) as u32).unwrap(),
+            pre_new_ids.get(i as u32).unwrap()
+        );
+    }
 }

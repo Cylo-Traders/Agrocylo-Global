@@ -48,7 +48,7 @@ fn test_registry_initializes_correctly() {
         refs,
         ContractRefs {
             escrow_contract,
-            production_contract,
+            production_contract
         }
     );
 }
@@ -282,7 +282,7 @@ fn test_reputation_starts_at_zero_for_unknown_farmer() {
         ReputationRecord {
             score: 0,
             completed_orders: 0,
-            disputed_orders: 0,
+            disputed_orders: 0
         }
     );
 }
@@ -423,6 +423,7 @@ fn test_mint_batch_rejects_farmer_mismatch() {
         &String::from_str(&env, "Maize"),
         &0,
         &100,
+        &String::from_str(&env, "kg"),
     );
     assert_eq!(
         result.unwrap_err().unwrap(),
@@ -443,11 +444,15 @@ fn test_mint_batch_succeeds_for_matching_farmer() {
         &String::from_str(&env, "Maize"),
         &0,
         &100,
+        &String::from_str(&env, "kg"),
     );
 
     let batch = client.get_batch(&batch_id).unwrap();
     assert_eq!(batch.farmer, farmer_one);
     assert_eq!(batch.campaign_id, 1);
+    assert_eq!(batch.crop, String::from_str(&env, "Maize"));
+    assert_eq!(batch.quantity, 100);
+    assert_eq!(batch.unit, String::from_str(&env, "kg"));
 }
 
 #[test]
@@ -463,6 +468,7 @@ fn test_mint_batch_link_order_provenance_lifecycle() {
         &String::from_str(&env, "Wheat"),
         &100,
         &500,
+        &String::from_str(&env, "kg"),
     );
 
     client.link_batch_to_order(&production_contract, &batch_id, &42);
@@ -470,6 +476,7 @@ fn test_mint_batch_link_order_provenance_lifecycle() {
     let batch = client.get_batch(&batch_id).unwrap();
     assert_eq!(batch.batch_id, batch_id);
     assert_eq!(batch.farmer, farmer_one);
+    assert_eq!(batch.unit, String::from_str(&env, "kg"));
 
     let history = client.get_batch_history(&42);
     assert_eq!(history.len(), 1);
@@ -489,6 +496,7 @@ fn test_link_batch_to_order_duplicate_link_rejected() {
         &String::from_str(&env, "Wheat"),
         &100,
         &500,
+        &String::from_str(&env, "kg"),
     );
 
     client.link_batch_to_order(&production_contract, &batch_id, &42);
@@ -514,6 +522,7 @@ fn test_mint_batch_unauthorized_source_rejected() {
         &String::from_str(&env, "Wheat"),
         &100,
         &500,
+        &String::from_str(&env, "kg"),
     );
     assert_eq!(
         res.unwrap_err().unwrap(),
@@ -615,6 +624,7 @@ fn test_batch_to_order_provenance_links_bounded_and_paginated() {
         &String::from_str(&env, "Maize"),
         &100,
         &500,
+        &String::from_str(&env, "kg"),
     );
 
     for order_id in 1..=50u64 {
@@ -625,7 +635,10 @@ fn test_batch_to_order_provenance_links_bounded_and_paginated() {
     assert_eq!(batch.linked_order_count, 50);
 
     let err = client.try_link_batch_to_order(&production_contract, &batch_id, &51);
-    assert_eq!(err.unwrap_err().unwrap(), RegistryError::ProvenanceLinkLimitReached);
+    assert_eq!(
+        err.unwrap_err().unwrap(),
+        RegistryError::ProvenanceLinkLimitReached
+    );
 
     let page1 = client.get_batch_orders(&batch_id, &0, &20);
     assert_eq!(page1.len(), 20);
@@ -646,6 +659,7 @@ fn test_batch_to_order_provenance_links_bounded_and_paginated() {
             &String::from_str(&env, "Maize"),
             &100,
             &100,
+            &String::from_str(&env, "kg"),
         );
         client.link_batch_to_order(&production_contract, &b_id, &999);
     }
@@ -656,10 +670,14 @@ fn test_batch_to_order_provenance_links_bounded_and_paginated() {
         &String::from_str(&env, "Maize"),
         &100,
         &100,
+        &String::from_str(&env, "kg"),
     );
     let order_cap_err =
         client.try_link_batch_to_order(&production_contract, &overflow_batch_id, &999);
-    assert_eq!(order_cap_err.unwrap_err().unwrap(), RegistryError::ProvenanceLinkLimitReached);
+    assert_eq!(
+        order_cap_err.unwrap_err().unwrap(),
+        RegistryError::ProvenanceLinkLimitReached
+    );
 
     let history = client.get_batch_history(&999);
     assert_eq!(history.len(), 50);
@@ -671,9 +689,11 @@ fn test_batch_to_order_provenance_links_bounded_and_paginated() {
 
 #[test]
 fn test_paused_blocks_record_order_outcome_and_unpause_restores_it() {
-    let (_env, client, admin, escrow_contract, _, _, farmer_one, _) = setup_test();
+    let (env, client, admin, escrow_contract, _, _, farmer_one, _) = setup_test();
+    let guardian = Address::generate(&env);
+    client.set_guardian(&admin, &guardian);
 
-    client.pause(&admin);
+    client.pause(&guardian);
     assert!(client.is_paused());
 
     let paused_err = client
@@ -700,8 +720,10 @@ fn test_paused_blocks_mint_batch_and_leaves_storage_unchanged() {
     let (env, client, admin, _, production_contract, _, farmer_one, _) = setup_test();
     client.register_farmer(&farmer_one);
     client.register_campaign(&production_contract, &1, &farmer_one, &None);
+    let guardian = Address::generate(&env);
+    client.set_guardian(&admin, &guardian);
 
-    client.pause(&admin);
+    client.pause(&guardian);
     let paused_err = client
         .try_mint_batch(
             &production_contract,
@@ -710,6 +732,7 @@ fn test_paused_blocks_mint_batch_and_leaves_storage_unchanged() {
             &String::from_str(&env, "Maize"),
             &100,
             &250,
+            &String::from_str(&env, "kg"),
         )
         .unwrap_err()
         .unwrap();
@@ -724,6 +747,7 @@ fn test_paused_blocks_mint_batch_and_leaves_storage_unchanged() {
         &String::from_str(&env, "Maize"),
         &100,
         &250,
+        &String::from_str(&env, "kg"),
     );
     let batch = client.get_batch(&batch_id).unwrap();
     assert_eq!(batch.farmer, farmer_one);
@@ -742,9 +766,12 @@ fn test_paused_blocks_link_batch_to_order_and_read_queries_still_work() {
         &String::from_str(&env, "Wheat"),
         &100,
         &500,
+        &String::from_str(&env, "kg"),
     );
 
-    client.pause(&admin);
+    let guardian = Address::generate(&env);
+    client.set_guardian(&admin, &guardian);
+    client.pause(&guardian);
     let paused_err = client
         .try_link_batch_to_order(&production_contract, &batch_id, &42)
         .unwrap_err()
@@ -765,10 +792,12 @@ fn test_paused_blocks_link_batch_to_order_and_read_queries_still_work() {
 
 #[test]
 fn test_paused_blocks_register_campaign_and_unpause_restores_it() {
-    let (_env, client, admin, _, production_contract, _, farmer_one, _) = setup_test();
+    let (env, client, admin, _, production_contract, _, farmer_one, _) = setup_test();
     client.register_farmer(&farmer_one);
+    let guardian = Address::generate(&env);
+    client.set_guardian(&admin, &guardian);
 
-    client.pause(&admin);
+    client.pause(&guardian);
     let paused_err = client
         .try_register_campaign(&production_contract, &1, &farmer_one, &None)
         .unwrap_err()
@@ -780,4 +809,91 @@ fn test_paused_blocks_register_campaign_and_unpause_restores_it() {
     client.register_campaign(&production_contract, &1, &farmer_one, &None);
     let campaign = client.get_campaign(&1).unwrap();
     assert_eq!(campaign.farmer, farmer_one);
+}
+
+#[test]
+fn test_mint_batch_validates_crop_quantity_and_unit() {
+    let (env, client, _, _, production_contract, _, farmer_one, _) = setup_test();
+    client.register_farmer(&farmer_one);
+    client.register_campaign(&production_contract, &1, &farmer_one, &None);
+
+    // Non-positive quantity rejected
+    assert_eq!(
+        client
+            .try_mint_batch(
+                &production_contract,
+                &1,
+                &farmer_one,
+                &String::from_str(&env, "Maize"),
+                &100,
+                &0,
+                &String::from_str(&env, "kg"),
+            )
+            .unwrap_err()
+            .unwrap(),
+        RegistryError::InvalidBatchInput
+    );
+    // Empty or whitespace-only crop rejected
+    assert_eq!(
+        client
+            .try_mint_batch(
+                &production_contract,
+                &1,
+                &farmer_one,
+                &String::from_str(&env, "   "),
+                &100,
+                &500,
+                &String::from_str(&env, "kg"),
+            )
+            .unwrap_err()
+            .unwrap(),
+        RegistryError::InvalidBatchInput
+    );
+    // Empty or whitespace-only unit rejected
+    assert_eq!(
+        client
+            .try_mint_batch(
+                &production_contract,
+                &1,
+                &farmer_one,
+                &String::from_str(&env, "Maize"),
+                &100,
+                &500,
+                &String::from_str(&env, ""),
+            )
+            .unwrap_err()
+            .unwrap(),
+        RegistryError::InvalidBatchInput
+    );
+    assert_eq!(
+        client
+            .try_mint_batch(
+                &production_contract,
+                &1,
+                &farmer_one,
+                &String::from_str(&env, "Maize"),
+                &100,
+                &500,
+                &String::from_str(&env, "  \t "),
+            )
+            .unwrap_err()
+            .unwrap(),
+        RegistryError::InvalidBatchInput
+    );
+
+    // Valid inputs succeed and preserve exact produce quantity and unit
+    let batch_id = client.mint_batch(
+        &production_contract,
+        &1,
+        &farmer_one,
+        &String::from_str(&env, "Cocoa Beans"),
+        &1_700_000_000,
+        &1_250,
+        &String::from_str(&env, "kg"),
+    );
+    let batch = client.get_batch(&batch_id).unwrap();
+    assert_eq!(batch.crop, String::from_str(&env, "Cocoa Beans"));
+    assert_eq!(batch.quantity, 1_250);
+    assert_eq!(batch.unit, String::from_str(&env, "kg"));
+    assert_eq!(batch.harvest_date, 1_700_000_000);
 }
