@@ -32,7 +32,7 @@
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, BytesN, Env,
-    Map, String, Symbol, Vec,
+    Map, String, Symbol, Vec, I256,
 };
 
 // ---------------------------------------------------------------------------
@@ -116,7 +116,7 @@ pub enum EscrowError {
 /// 50 variants (`ScSpecUdtErrorEnumV0::cases` is a `VecM<_, 50>`), and the
 /// governance/pause variants added for #757 pushed `EscrowError` over that
 /// limit. `From<EscrowError>` below covers exactly the shared-helper errors
-/// (`load_campaign`, `checked_add`/`checked_mul`, `admin`) that can flow
+/// (`load_campaign`, `checked_add`/`mul_div`, `admin`) that can flow
 /// into split-order entry points via `?`.
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -140,7 +140,7 @@ pub enum SplitOrderError {
     SplitFundingDeadlinePassed = 13,
     // Mirrors of the `EscrowError` variants that the shared helpers used by
     // the split-order entry points (`load_campaign`, `checked_add`,
-    // `checked_mul`, `admin`) can actually produce.
+    // `mul_div`, `admin`) can actually produce.
     CampaignNotFound = 20,
     CampaignNotHarvested = 21,
     InvalidAmount = 22,
@@ -160,6 +160,27 @@ pub enum SplitOrderError {
     /// a fee-on-transfer token to the whitelist would make this error path
     /// reachable on every funding call for that token.
     UnsupportedToken = 28,
+}
+
+/// Errors from the provenance reconciliation entry points (Issue #1637). A
+/// separate enum because `EscrowError` already sits at Soroban's 50-variant
+/// cap; codes start at 200 so they never collide with `EscrowError` values.
+///
+/// These cover requests that cannot be attempted at all. The outcome of an
+/// attempt that did reach the registry is a `ProvenanceStatus`, returned as a
+/// success value because returning an error would roll back the retry record.
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum ProvenanceError {
+    RegistryNotConfigured = 200,
+    CampaignNotFound = 201,
+    /// The campaign has no attested harvest to mint a batch from.
+    HarvestNotRecorded = 202,
+    OrderNotFound = 203,
+    /// Only confirmed orders belong in provenance.
+    OrderNotConfirmed = 204,
+    ContractPaused = 205,
 }
 
 impl From<EscrowError> for SplitOrderError {
@@ -268,6 +289,37 @@ pub struct HarvestRecord {
     pub quantity: i128,
     pub unit: String,
     pub harvest_date: u64,
+}
+
+/// Outcome of mirroring a harvest or confirmed order into the registry
+/// (Issue #1637).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProvenanceStatus {
+    /// The registry holds this record.
+    Synced,
+    /// The order cannot be linked until its campaign's batch is minted; call
+    /// `sync_campaign_provenance` first.
+    AwaitingBatch,
+    /// The registry call failed for a reason that may clear up, e.g. the
+    /// registry is paused. Carries the registry error code, or 0 when the
+    /// call failed without one.
+    Retryable(u32),
+    /// The registry rejected this exact record (carries its error code).
+    /// Retrying stays possible but will not succeed until an operator changes
+    /// something, e.g. upgrades the registry or points at another one.
+    Failed(u32),
+}
+
+/// Durable marker for a harvest or order missing from the registry. Exists
+/// only while the record is out of sync.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProvenanceSyncRecord {
+    pub status: ProvenanceStatus,
+    /// Failed attempts so far, including the original one.
+    pub attempts: u32,
+    pub last_attempt_at: u64,
 }
 
 #[contracttype]
@@ -400,6 +452,12 @@ pub enum DataKey {
     /// Issue #1636: attested harvest produce facts (crop, quantity, unit,
     /// harvest_date), stored separately from `Campaign.total_raised`.
     CampaignHarvest(u64),
+    /// Issue #1637: present while a campaign's harvest batch is missing from
+    /// the registry.
+    CampaignProvenancePending(u64),
+    /// Issue #1637: present while a confirmed order is not linked to its
+    /// harvest batch in the registry.
+    OrderProvenancePending(u64),
 }
 
 /// Current on-chain storage layout version (Issue #757). Bump when a stored
@@ -1057,10 +1115,7 @@ impl ProductionEscrowContract {
         }
         campaign.status = CampaignStatus::InProduction;
 
-        let tranche = checked_div(
-            checked_mul(campaign.total_raised, TRANCHE_START_BPS)?,
-            BPS_DENOM,
-        )?;
+        let tranche = mul_div(&env, campaign.total_raised, TRANCHE_START_BPS, BPS_DENOM)?;
         release_tranche_internal(&env, &mut campaign, tranche)?;
 
         save_campaign(&env, &campaign);
@@ -1108,11 +1163,10 @@ impl ProductionEscrowContract {
         }
         campaign.status = CampaignStatus::Harvested;
 
-        let cumulative_target = checked_div(
-            checked_mul(
-                campaign.total_raised,
-                TRANCHE_START_BPS + TRANCHE_HARVEST_BPS,
-            )?,
+        let cumulative_target = mul_div(
+            &env,
+            campaign.total_raised,
+            TRANCHE_START_BPS + TRANCHE_HARVEST_BPS,
             BPS_DENOM,
         )?;
         let delta = checked_sub(cumulative_target, campaign.tranche_released)?;
@@ -1141,31 +1195,16 @@ impl ProductionEscrowContract {
             (campaign_id, farmer.clone()),
         );
 
-        // Issue #1572 / #1636: mint a provenance batch in the registry
-        // (best-effort) using the attested produce crop, quantity, and unit —
-        // kept strictly separate from `campaign.total_raised` funding amounts.
-        // A registry failure does not roll back the harvest — provenance is
-        // observability, not a fund-safety invariant.
-        if let Some(registry) = env
-            .storage()
-            .instance()
-            .get::<_, Address>(&DataKey::RegistryContract)
-        {
-            if let Ok(batch_id) = registry_client::mint_batch(
-                &env,
-                &registry,
-                campaign_id,
-                &farmer,
-                crop,
-                harvest_date,
-                harvest_quantity,
-                harvest_unit,
-            ) {
-                let batch_key = DataKey::CampaignBatchId(campaign_id);
-                env.storage().persistent().set(&batch_key, &batch_id);
-                env.storage()
-                    .persistent()
-                    .extend_ttl(&batch_key, TTL_THRESHOLD, TTL_EXTEND);
+        // Issue #1572 / #1636: mint a provenance batch in the registry using
+        // the attested produce crop, quantity, and unit — kept strictly
+        // separate from `campaign.total_raised` funding amounts. A registry
+        // failure does not roll back the harvest: provenance is observability,
+        // not a fund-safety invariant. It is recorded instead, so it can be
+        // retried with `sync_campaign_provenance` (Issue #1637).
+        if let Some(registry) = registry_address(&env) {
+            let status = mint_harvest_batch(&env, &registry, campaign_id, &farmer, &harvest_record);
+            if status != ProvenanceStatus::Synced {
+                record_unsynced(&env, ProvenanceSubject::Campaign(campaign_id), status);
             }
         }
 
@@ -1279,8 +1318,10 @@ impl ProductionEscrowContract {
         }
 
         let cfg = configs.get(next_idx).unwrap();
-        let tranche_amount = checked_div(
-            checked_mul(campaign.total_raised, cfg.release_bps as i128)?,
+        let tranche_amount = mul_div(
+            &env,
+            campaign.total_raised,
+            cfg.release_bps as i128,
             BPS_DENOM,
         )?;
         if tranche_amount > 0 {
@@ -1456,13 +1497,13 @@ impl ProductionEscrowContract {
         id += 1;
         env.storage().instance().set(&DataKey::OrderCount, &id);
 
-        // Issue #853: Use checked_mul for fee calculation.
+        // Issue #853 / #1640: overflow-safe fee calculation.
         let fee_rate_bps: u32 = env
             .storage()
             .instance()
             .get(&DataKey::FeeRateBps)
             .unwrap_or(0);
-        let fee = checked_mul(actual_amount, fee_rate_bps as i128)? / 10_000;
+        let fee = mul_div(&env, actual_amount, fee_rate_bps as i128, BPS_DENOM)?;
 
         let order = Order {
             id,
@@ -1598,7 +1639,7 @@ impl ProductionEscrowContract {
             .instance()
             .get(&DataKey::FeeRateBps)
             .unwrap_or(0);
-        let fee = checked_mul(total_amount, fee_rate_bps as i128)? / 10_000;
+        let fee = mul_div(&env, total_amount, fee_rate_bps as i128, BPS_DENOM)?;
 
         let mut order_id: u64 = env
             .storage()
@@ -2080,24 +2121,99 @@ impl ProductionEscrowContract {
         }
 
         // Issue #1572: link this order to the campaign's harvest batch in the
-        // registry (best-effort). Only attempted if the campaign already has a
-        // batch_id stored from `mark_harvest`. A registry failure does not
-        // roll back the confirmation.
-        if let Some(registry) = env
-            .storage()
-            .instance()
-            .get::<_, Address>(&DataKey::RegistryContract)
-        {
-            if let Some(batch_id) = env
-                .storage()
-                .persistent()
-                .get::<_, u64>(&DataKey::CampaignBatchId(order.campaign_id))
-            {
-                let _ = registry_client::link_batch_to_order(&env, &registry, batch_id, order_id);
+        // registry. A failure does not roll back the confirmation; it is
+        // recorded so it can be retried with `sync_order_provenance`
+        // (Issue #1637). That includes orders confirmed before a batch exists.
+        if let Some(registry) = registry_address(&env) {
+            let status = link_order_to_batch(&env, &registry, order.campaign_id, order_id);
+            if status != ProvenanceStatus::Synced {
+                record_unsynced(&env, ProvenanceSubject::Order(order_id), status);
             }
         }
 
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Provenance reconciliation (Issue #1637)
+    // -----------------------------------------------------------------------
+
+    /// Retry minting the registry batch for a campaign's harvest.
+    ///
+    /// Permissionless: it only replays the facts the farmer and attester
+    /// already signed off on in `mark_harvest`, and never touches campaign
+    /// state or funds. Each call makes at most one registry call, and none
+    /// once a batch id is stored, so a harvest is never minted twice.
+    ///
+    /// Attempts are counted but not capped — a cap on a permissionless call
+    /// would let anyone use up the attempts and block a legitimate retry.
+    ///
+    /// Also works for harvests recorded before a registry was configured.
+    pub fn sync_campaign_provenance(
+        env: Env,
+        campaign_id: u64,
+    ) -> Result<ProvenanceStatus, ProvenanceError> {
+        require_not_paused(&env).map_err(|_| ProvenanceError::ContractPaused)?;
+        bump_instance(&env);
+        let registry = registry_address(&env).ok_or(ProvenanceError::RegistryNotConfigured)?;
+        let campaign =
+            load_campaign(&env, campaign_id).map_err(|_| ProvenanceError::CampaignNotFound)?;
+
+        let status = if campaign_batch_id(&env, campaign_id).is_some() {
+            ProvenanceStatus::Synced
+        } else {
+            let harvest: HarvestRecord = env
+                .storage()
+                .persistent()
+                .get(&DataKey::CampaignHarvest(campaign_id))
+                .ok_or(ProvenanceError::HarvestNotRecorded)?;
+            mint_harvest_batch(&env, &registry, campaign_id, &campaign.farmer, &harvest)
+        };
+        record_sync_outcome(&env, ProvenanceSubject::Campaign(campaign_id), &status);
+        Ok(status)
+    }
+
+    /// Retry linking a confirmed order to its campaign's harvest batch.
+    ///
+    /// Permissionless, at most one registry call, and never touches order
+    /// state or funds. Repeating it is harmless: the registry refuses a
+    /// duplicate link and that answer is treated as `Synced`.
+    pub fn sync_order_provenance(
+        env: Env,
+        order_id: u64,
+    ) -> Result<ProvenanceStatus, ProvenanceError> {
+        require_not_paused(&env).map_err(|_| ProvenanceError::ContractPaused)?;
+        bump_instance(&env);
+        let registry = registry_address(&env).ok_or(ProvenanceError::RegistryNotConfigured)?;
+        let order: Order = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Order(order_id))
+            .ok_or(ProvenanceError::OrderNotFound)?;
+        if order.status != OrderStatus::Confirmed {
+            return Err(ProvenanceError::OrderNotConfirmed);
+        }
+
+        let status = link_order_to_batch(&env, &registry, order.campaign_id, order_id);
+        record_sync_outcome(&env, ProvenanceSubject::Order(order_id), &status);
+        Ok(status)
+    }
+
+    /// The outstanding sync failure for a campaign's harvest, if any.
+    pub fn get_campaign_provenance_pending(
+        env: Env,
+        campaign_id: u64,
+    ) -> Option<ProvenanceSyncRecord> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::CampaignProvenancePending(campaign_id))
+    }
+
+    /// The outstanding sync failure for a confirmed order, if any.
+    pub fn get_order_provenance_pending(env: Env, order_id: u64) -> Option<ProvenanceSyncRecord> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::OrderProvenancePending(order_id))
     }
 
     // -----------------------------------------------------------------------
@@ -2166,7 +2282,7 @@ impl ProductionEscrowContract {
         if pool <= 0 {
             return Err(EscrowError::NothingToClaim);
         }
-        let payout = checked_mul(pool, contribution)? / campaign.total_raised;
+        let payout = mul_div(&env, pool, contribution, campaign.total_raised)?;
         if payout <= 0 {
             return Err(EscrowError::NothingToClaim);
         }
@@ -2283,7 +2399,7 @@ impl ProductionEscrowContract {
 
         let token_client = token::Client::new(&env, &campaign.token);
         let total_refunded = get_total_refunded(&env, campaign_id);
-        let payout = compute_campaign_refund_payout(&campaign, contribution, total_refunded)?;
+        let payout = compute_campaign_refund_payout(&env, &campaign, contribution, total_refunded)?;
         if payout <= 0 {
             return Err(EscrowError::NothingToClaim);
         }
@@ -2327,7 +2443,7 @@ impl ProductionEscrowContract {
             return 0;
         }
         let total_refunded = get_total_refunded(&env, campaign_id);
-        compute_campaign_refund_payout(&campaign, contribution, total_refunded).unwrap_or(0)
+        compute_campaign_refund_payout(&env, &campaign, contribution, total_refunded).unwrap_or(0)
     }
 
     // -----------------------------------------------------------------------
@@ -2436,7 +2552,8 @@ impl ProductionEscrowContract {
                 continue;
             }
             let payout =
-                match compute_campaign_refund_payout(&campaign, contribution, total_refunded) {
+                match compute_campaign_refund_payout(&env, &campaign, contribution, total_refunded)
+                {
                     Ok(p) => p,
                     Err(_) => continue,
                 };
@@ -2735,9 +2852,7 @@ impl ProductionEscrowContract {
     /// Returns the registry provenance `batch_id` minted for a campaign's
     /// harvest, if a registry was configured when `mark_harvest` succeeded.
     pub fn get_campaign_batch_id(env: Env, campaign_id: u64) -> Option<u64> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::CampaignBatchId(campaign_id))
+        campaign_batch_id(&env, campaign_id)
     }
 
     pub fn get_order(env: Env, order_id: u64) -> Result<Order, EscrowError> {
@@ -2779,7 +2894,44 @@ impl ProductionEscrowContract {
 
 /// Minimal registry contract client for cross-contract calls.
 mod registry_client {
-    use soroban_sdk::{Address, Env, IntoVal, String, Symbol, Val, Vec};
+    use soroban_sdk::{
+        xdr::ScErrorType, Address, Env, Error as HostError, IntoVal, InvokeError, String, Symbol,
+        Val, Vec,
+    };
+
+    // Mirrors of `registry::RegistryError` codes (Issue #1637). The registry
+    // is only a dev-dependency, so a test pins these to the real enum.
+    pub const UNAUTHORIZED_CONTRACT: u32 = 6;
+    pub const FARMER_NOT_REGISTERED: u32 = 4;
+    pub const INVALID_FARMER_ADDRESS: u32 = 7;
+    pub const BATCH_NOT_FOUND: u32 = 8;
+    pub const ORDER_BATCH_LINK_EXISTS: u32 = 9;
+    pub const INVALID_BATCH_INPUT: u32 = 16;
+    pub const PROVENANCE_LINK_LIMIT_REACHED: u32 = 17;
+
+    /// Whether the registry will keep rejecting the same record until an
+    /// operator intervenes. Anything unrecognised counts as retryable.
+    pub fn is_permanent(code: u32) -> bool {
+        matches!(
+            code,
+            UNAUTHORIZED_CONTRACT
+                | FARMER_NOT_REGISTERED
+                | INVALID_FARMER_ADDRESS
+                | BATCH_NOT_FOUND
+                | INVALID_BATCH_INPUT
+                | PROVENANCE_LINK_LIMIT_REACHED
+        )
+    }
+
+    /// The registry's own error code, or 0 when the call failed without one
+    /// (trap, missing contract, ...).
+    fn error_code(err: Result<HostError, InvokeError>) -> u32 {
+        match err {
+            Ok(e) if e.is_type(ScErrorType::Contract) => e.get_code(),
+            Err(InvokeError::Contract(code)) => code,
+            _ => 0,
+        }
+    }
 
     pub fn register_campaign(
         env: &Env,
@@ -2799,9 +2951,8 @@ mod registry_client {
     }
 
     /// Issue #1572 / #1636: mint a harvest batch in the registry, returning the
-    /// new batch_id. Best-effort: uses `try_invoke_contract` so a registry
-    /// failure is surfaced as an `Err` rather than a trap, allowing the caller
-    /// to decide whether to propagate or ignore it.
+    /// new batch_id. Uses `try_invoke_contract` so a registry failure is
+    /// surfaced as an `Err` carrying its error code rather than a trap.
     #[allow(clippy::too_many_arguments)]
     pub fn mint_batch(
         env: &Env,
@@ -2812,7 +2963,7 @@ mod registry_client {
         harvest_date: u64,
         quantity: i128,
         unit: String,
-    ) -> Result<u64, ()> {
+    ) -> Result<u64, u32> {
         let func = Symbol::new(env, "mint_batch");
         let mut args: Vec<Val> = Vec::new(env);
         args.push_back(env.current_contract_address().into_val(env));
@@ -2822,31 +2973,163 @@ mod registry_client {
         args.push_back(harvest_date.into_val(env));
         args.push_back(quantity.into_val(env));
         args.push_back(unit.into_val(env));
-        use soroban_sdk::Error as HostError;
         match env.try_invoke_contract::<u64, HostError>(registry, &func, args) {
             Ok(Ok(batch_id)) => Ok(batch_id),
-            _ => Err(()),
+            Ok(Err(_)) => Err(0),
+            Err(err) => Err(error_code(err)),
         }
     }
 
-    /// Issue #1572: link an order to a batch in the registry. Best-effort:
-    /// a failure is silently ignored so it does not block order confirmation.
+    /// Issue #1572: link an order to a batch in the registry. Failures carry
+    /// the registry's error code, as in `mint_batch`.
     pub fn link_batch_to_order(
         env: &Env,
         registry: &Address,
         batch_id: u64,
         order_id: u64,
-    ) -> Result<(), ()> {
+    ) -> Result<(), u32> {
         let func = Symbol::new(env, "link_batch_to_order");
         let mut args: Vec<Val> = Vec::new(env);
         args.push_back(env.current_contract_address().into_val(env));
         args.push_back(batch_id.into_val(env));
         args.push_back(order_id.into_val(env));
-        use soroban_sdk::Error as HostError;
         match env.try_invoke_contract::<(), HostError>(registry, &func, args) {
-            Ok(_) => Ok(()),
-            Err(_) => Err(()),
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(0),
+            Err(err) => Err(error_code(err)),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Provenance synchronization (Issue #1637)
+// ---------------------------------------------------------------------------
+
+/// What a pending-sync record is about.
+#[derive(Clone, Copy)]
+enum ProvenanceSubject {
+    Campaign(u64),
+    Order(u64),
+}
+
+impl ProvenanceSubject {
+    fn key(self) -> DataKey {
+        match self {
+            Self::Campaign(id) => DataKey::CampaignProvenancePending(id),
+            Self::Order(id) => DataKey::OrderProvenancePending(id),
+        }
+    }
+
+    fn topic_and_id(self) -> (Symbol, u64) {
+        match self {
+            Self::Campaign(id) => (t_campaign(), id),
+            Self::Order(id) => (t_order(), id),
+        }
+    }
+}
+
+fn registry_address(env: &Env) -> Option<Address> {
+    env.storage().instance().get(&DataKey::RegistryContract)
+}
+
+fn campaign_batch_id(env: &Env, campaign_id: u64) -> Option<u64> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::CampaignBatchId(campaign_id))
+}
+
+fn status_for_registry_error(code: u32) -> ProvenanceStatus {
+    if registry_client::is_permanent(code) {
+        ProvenanceStatus::Failed(code)
+    } else {
+        ProvenanceStatus::Retryable(code)
+    }
+}
+
+/// Mint the registry batch for a harvest and store its id. The caller must
+/// have checked that the campaign has no batch yet: the registry mints a new
+/// batch on every call.
+fn mint_harvest_batch(
+    env: &Env,
+    registry: &Address,
+    campaign_id: u64,
+    farmer: &Address,
+    harvest: &HarvestRecord,
+) -> ProvenanceStatus {
+    match registry_client::mint_batch(
+        env,
+        registry,
+        campaign_id,
+        farmer,
+        harvest.crop.clone(),
+        harvest.harvest_date,
+        harvest.quantity,
+        harvest.unit.clone(),
+    ) {
+        Ok(batch_id) => {
+            let batch_key = DataKey::CampaignBatchId(campaign_id);
+            env.storage().persistent().set(&batch_key, &batch_id);
+            env.storage()
+                .persistent()
+                .extend_ttl(&batch_key, TTL_THRESHOLD, TTL_EXTEND);
+            ProvenanceStatus::Synced
+        }
+        Err(code) => status_for_registry_error(code),
+    }
+}
+
+fn link_order_to_batch(
+    env: &Env,
+    registry: &Address,
+    campaign_id: u64,
+    order_id: u64,
+) -> ProvenanceStatus {
+    let Some(batch_id) = campaign_batch_id(env, campaign_id) else {
+        return ProvenanceStatus::AwaitingBatch;
+    };
+    match registry_client::link_batch_to_order(env, registry, batch_id, order_id) {
+        Ok(()) | Err(registry_client::ORDER_BATCH_LINK_EXISTS) => ProvenanceStatus::Synced,
+        Err(code) => status_for_registry_error(code),
+    }
+}
+
+/// Persist (or refresh) the marker for a record missing from the registry.
+fn record_unsynced(env: &Env, subject: ProvenanceSubject, status: ProvenanceStatus) {
+    let key = subject.key();
+    let attempts = env
+        .storage()
+        .persistent()
+        .get::<_, ProvenanceSyncRecord>(&key)
+        .map_or(0, |r| r.attempts)
+        .saturating_add(1);
+    let record = ProvenanceSyncRecord {
+        status: status.clone(),
+        attempts,
+        last_attempt_at: env.ledger().timestamp(),
+    };
+    env.storage().persistent().set(&key, &record);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND);
+
+    let (topic, id) = subject.topic_and_id();
+    env.events()
+        .publish((topic, symbol_short!("prov_pend")), (id, status, attempts));
+}
+
+/// Apply the result of a retry: clear the marker on success, refresh it
+/// otherwise.
+fn record_sync_outcome(env: &Env, subject: ProvenanceSubject, status: &ProvenanceStatus) {
+    if *status != ProvenanceStatus::Synced {
+        record_unsynced(env, subject, status.clone());
+        return;
+    }
+    let key = subject.key();
+    if env.storage().persistent().has(&key) {
+        env.storage().persistent().remove(&key);
+        let (topic, id) = subject.topic_and_id();
+        env.events()
+            .publish((topic, symbol_short!("prov_sync")), (id,));
     }
 }
 
@@ -2888,16 +3171,24 @@ fn checked_sub(a: i128, b: i128) -> Result<i128, EscrowError> {
     a.checked_sub(b).ok_or(EscrowError::InvalidAmount)
 }
 
-fn checked_mul(a: i128, b: i128) -> Result<i128, EscrowError> {
-    a.checked_mul(b).ok_or(EscrowError::InvalidAmount)
-}
-
-/// Issue #853: Checked division (safe for non-zero divisors).
-fn checked_div(a: i128, b: i128) -> Result<i128, EscrowError> {
-    if b == 0 {
+/// Computes `floor(a * b / denom)` without losing results to intermediate
+/// overflow (Issue #1640): products that do not fit in `i128` are evaluated
+/// in 256 bits. Fails only for a zero denominator or when the final quotient
+/// itself is not representable. Ordinary amounts never leave the `i128` path.
+///
+/// Mirrored in `investment_basket`; keep the two in step.
+fn mul_div(env: &Env, a: i128, b: i128, denom: i128) -> Result<i128, EscrowError> {
+    if let Some(product) = a.checked_mul(b) {
+        return product.checked_div(denom).ok_or(EscrowError::InvalidAmount);
+    }
+    if denom == 0 {
         return Err(EscrowError::InvalidAmount);
     }
-    Ok(a / b)
+    I256::from_i128(env, a)
+        .mul(&I256::from_i128(env, b))
+        .div(&I256::from_i128(env, denom))
+        .to_i128()
+        .ok_or(EscrowError::InvalidAmount)
 }
 
 /// Issue #850: Measure actual token delta to defend against fee-on-transfer tokens.
@@ -3072,7 +3363,7 @@ fn refund_split_order_pro_rata(
         if share <= 0 {
             continue;
         }
-        let refund_amount = checked_mul(pool, share)? / order.total_amount;
+        let refund_amount = mul_div(env, pool, share, order.total_amount)?;
         if refund_amount > 0 {
             token_client.transfer(&env.current_contract_address(), &co_buyer, &refund_amount);
         }
@@ -3110,7 +3401,11 @@ fn campaign_available_pool(campaign: &Campaign, total_refunded: i128) -> Result<
     Ok(available)
 }
 
+/// Single source of truth for a refund amount: `refund`,
+/// `batch_refund_investors` and the read-only `refundable_amount` all go
+/// through here so a quote always matches the payout (Issue #1640).
 fn compute_campaign_refund_payout(
+    env: &Env,
     campaign: &Campaign,
     contribution: i128,
     total_refunded: i128,
@@ -3123,7 +3418,7 @@ fn compute_campaign_refund_payout(
         return Ok(contribution.min(available));
     }
     let base_pool = campaign_available_pool(campaign, 0)?;
-    let share = checked_mul(base_pool, contribution)? / campaign.total_raised;
+    let share = mul_div(env, base_pool, contribution, campaign.total_raised)?;
     Ok(share.min(available))
 }
 
@@ -3199,8 +3494,7 @@ fn resolve_dispute_internal(
             let total_refunded = get_total_refunded(env, campaign_id);
             let pool = campaign_available_pool(&campaign, total_refunded)?;
             if pool > 0 && farmer_bps > 0 {
-                let farmer_cut =
-                    (checked_div(checked_mul(pool, farmer_bps as i128)?, BPS_DENOM)?).min(pool);
+                let farmer_cut = mul_div(env, pool, farmer_bps as i128, BPS_DENOM)?.min(pool);
                 if farmer_cut > 0 {
                     let token_client = token::Client::new(env, &campaign.token);
                     token_client.transfer(
@@ -3262,10 +3556,7 @@ fn release_tranche_internal(
     // Enforce maximum cumulative tranche cap to always preserve at least
     // (100% - MAX_TRANCHE_BPS) of raised funds for investor refunds.
     let new_total = campaign.tranche_released + amount;
-    let max_allowed = checked_div(
-        checked_mul(campaign.total_raised, MAX_TRANCHE_BPS)?,
-        BPS_DENOM,
-    )?;
+    let max_allowed = mul_div(env, campaign.total_raised, MAX_TRANCHE_BPS, BPS_DENOM)?;
     if new_total > max_allowed {
         return Err(EscrowError::InvalidTranche);
     }
@@ -3287,7 +3578,11 @@ mod cost_harness_tests;
 #[cfg(test)]
 mod invariant_tests;
 #[cfg(test)]
+mod large_balance_tests;
+#[cfg(test)]
 mod pause_gating_tests;
+#[cfg(test)]
+mod provenance_sync_tests;
 #[cfg(test)]
 mod state_machine_tests;
 #[cfg(test)]
