@@ -107,10 +107,20 @@ describe('GET /group-orders (#1257)', () => {
     expect(mockFindMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { status: 'OPEN' },
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         take: 101,
       }),
     );
+  });
+
+  it('rejects an unknown or stale cursor instead of restarting at page one', async () => {
+    mockFindUnique.mockResolvedValue(null);
+
+    const res = await request(makeApp()).get(
+      '/group-orders?cursor=00000000-0000-0000-0000-000000000000',
+    );
+
+    expect(res.status).toBe(400);
   });
 
   it('returns an empty array when nothing is open', async () => {
@@ -188,10 +198,15 @@ describe('POST /group-orders/:id/join (#1257)', () => {
       // Simulate the tx: findUnique -> participant.create -> update
       const txMock = {
         groupOrder: {
-          findUnique: vi.fn().mockResolvedValue(openOrder),
-          update: vi.fn().mockResolvedValue(updated),
+          findUnique: vi.fn()
+            .mockResolvedValueOnce(openOrder)
+            .mockResolvedValue(updated),
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         },
-        groupOrderParticipant: { create: vi.fn().mockResolvedValue({}) },
+        groupOrderParticipant: {
+          findUnique: vi.fn().mockResolvedValue(null),
+          create: vi.fn().mockResolvedValue({}),
+        },
       };
       return (cb as (tx: typeof txMock) => Promise<unknown>)(txMock);
     });
@@ -225,13 +240,16 @@ describe('POST /group-orders/:id/join (#1257)', () => {
     mockTransaction.mockImplementation(async (cb: unknown) => {
       const txMock = {
         groupOrder: {
-          findUnique: vi.fn().mockResolvedValue(nearlyFull),
-          update: vi
-            .fn()
+          findUnique: vi.fn()
+            .mockResolvedValueOnce(nearlyFull)
             .mockResolvedValueOnce(filled)
-            .mockResolvedValueOnce(completed),
+            .mockResolvedValue(completed),
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         },
-        groupOrderParticipant: { create: vi.fn().mockResolvedValue({}) },
+        groupOrderParticipant: {
+          findUnique: vi.fn().mockResolvedValue(null),
+          create: vi.fn().mockResolvedValue({}),
+        },
       };
       return (cb as (tx: typeof txMock) => Promise<unknown>)(txMock);
     });
@@ -254,21 +272,24 @@ describe('POST /group-orders/:id/join (#1257)', () => {
     const nearlyFull = { ...openOrder, currentQuantity: 9 };
     const completed = { ...openOrder, currentQuantity: 10, status: 'COMPLETED' };
     mockTransaction.mockImplementation(async (cb: unknown) => {
-      const update = vi.fn().mockResolvedValue(completed);
       const txMock = {
         groupOrder: {
-          findUnique: vi.fn().mockResolvedValue(nearlyFull),
-          update,
+          findUnique: vi.fn()
+            .mockResolvedValueOnce(nearlyFull)
+            .mockResolvedValueOnce(completed),
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
         },
-        groupOrderParticipant: { create: vi.fn().mockResolvedValue({}) },
+        groupOrderParticipant: {
+          findUnique: vi.fn().mockResolvedValue(null),
+          create: vi.fn().mockResolvedValue({}),
+        },
       };
       const result = await (cb as (tx: typeof txMock) => Promise<unknown>)(
         txMock,
       );
-      expect(update).toHaveBeenCalledWith(
+      expect(txMock.groupOrder.updateMany).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({
-            currentQuantity: 10,
             status: 'COMPLETED',
           }),
         }),
@@ -307,9 +328,11 @@ describe('POST /group-orders/:id/join (#1257)', () => {
       const txMock = {
         groupOrder: {
           findUnique: vi.fn().mockResolvedValue(closed),
-          update: vi.fn(),
         },
-        groupOrderParticipant: { create: vi.fn() },
+        groupOrderParticipant: {
+          findUnique: vi.fn().mockResolvedValue(null),
+          create: vi.fn(),
+        },
       };
       return (cb as (tx: typeof txMock) => Promise<unknown>)(txMock);
     });
@@ -331,9 +354,9 @@ describe('POST /group-orders/:id/join (#1257)', () => {
       const txMock = {
         groupOrder: {
           findUnique: vi.fn().mockResolvedValue(openOrder),
-          update: vi.fn().mockResolvedValue(openOrder),
         },
         groupOrderParticipant: {
+          findUnique: vi.fn().mockResolvedValue(null),
           create: vi.fn().mockRejectedValue(uniqueViolation),
         },
       };

@@ -58,6 +58,20 @@ vi.mock('../db/client.js', () => {
       update: vi.fn().mockResolvedValue({}),
       delete: vi.fn().mockResolvedValue({}),
     },
+    dispute: {
+      findMany: vi.fn().mockResolvedValue([
+        {
+          id: 'dispute-uuid',
+          campaignId: 'camp-uuid',
+          initiatorAddress: 'GINITIATOR',
+          respondentAddress: 'GRESPONDENT',
+          status: 'Open',
+        },
+      ]),
+      update: vi.fn().mockResolvedValue({}),
+    },
+    disputeAuditEntry: { create: vi.fn().mockResolvedValue({}) },
+    disputeEvidence: { create: vi.fn().mockResolvedValue({}) },
     basket: {
       upsert: vi.fn().mockResolvedValue({ id: 'basket-uuid' }),
       findUnique: vi.fn().mockResolvedValue({
@@ -693,6 +707,43 @@ describe('EventPersister', () => {
       await EventPersister.persist(makeBasketClaimed());
 
       expect(prisma.$transaction).toHaveBeenCalledOnce();
+    });
+  });
+
+  describe('dispute post-commit broadcasts', () => {
+    it.each([
+      [
+        'dispute.resolved',
+        {
+          disputeId: 'dispute-uuid',
+          resolutionOutcome: 'resolved_for_buyer',
+          resolutionNotes: 'notes',
+        },
+        'dispute.resolved',
+      ],
+      [
+        'dispute.dismissed',
+        {
+          disputeId: 'dispute-uuid',
+          dismissalReason: 'frivolous',
+        },
+        'dispute.dismissed',
+      ],
+    ])('scopes %s broadcasts to initiator and respondent', async (_action, details, topic) => {
+      const { broadcastToMany } =
+        await import('../services/wsServer.js');
+
+      await EventPersister.persist({
+        ...baseEvent,
+        action: _action,
+        ...details,
+      } as never);
+
+      expect(vi.mocked(broadcastToMany)).toHaveBeenCalledWith(
+        ['GINITIATOR', 'GRESPONDENT'],
+        topic,
+        expect.any(Object),
+      );
     });
   });
 
