@@ -7,15 +7,9 @@
 /// tree via `env.set_auths()` or the call must fail.
 extern crate std;
 
-use soroban_sdk::{
-    testutils::{Address as _, AuthorizedFunction, AuthorizedInvocation, Ledger, LedgerInfo},
-    token::{Client as TokenClient, StellarAssetClient},
-    Address, Env, IntoVal, Symbol, Vec,
-};
+use soroban_sdk::{testutils::Address as _, token::StellarAssetClient, Address, Env, Vec};
 
-use crate::{
-    CampaignStatus, EscrowError, ProductionEscrowContract, ProductionEscrowContractClient,
-};
+use crate::{ProductionEscrowContract, ProductionEscrowContractClient};
 
 // ---------------------------------------------------------------------------
 // Minimal harness — NO mock_all_auths
@@ -25,10 +19,7 @@ struct AuthTestEnv<'a> {
     env: Env,
     client: ProductionEscrowContractClient<'a>,
     token_id: Address,
-    contract_id: Address,
-    admin: Address,
     attester: Address,
-    fee_collector: Address,
     farmer: Address,
     investor: Address,
     buyer: Address,
@@ -74,10 +65,7 @@ fn setup_no_mock_auths() -> AuthTestEnv<'static> {
         env,
         client,
         token_id,
-        contract_id,
-        admin,
         attester,
-        fee_collector,
         farmer,
         investor,
         buyer,

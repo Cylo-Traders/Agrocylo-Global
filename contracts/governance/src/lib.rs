@@ -319,7 +319,13 @@ impl GovernanceContract {
         // write succeeds to satisfy "event only after state change".
         env.events().publish(
             (t_governance(), symbol_short!("wt_set")),
-            (EVENT_SCHEMA_VERSION, voter_clone, prev_weight, weight, new_total),
+            (
+                EVENT_SCHEMA_VERSION,
+                voter_clone,
+                prev_weight,
+                weight,
+                new_total,
+            ),
         );
         Ok(())
     }
@@ -1033,10 +1039,7 @@ fn active_voting_migration_ready(env: &Env) -> bool {
             .instance()
             .get(&DataKey::ActiveVotingMigrationComplete)
             .unwrap_or(false)
-        && env
-            .storage()
-            .instance()
-            .has(&DataKey::ActiveVotingCount)
+        && env.storage().instance().has(&DataKey::ActiveVotingCount)
 }
 
 fn reconcile_active_voting(env: &Env) {

@@ -201,7 +201,11 @@ fn cost_harness_dispute_open_and_resolve() {
     let budget = test_env.env.cost_estimate().budget();
     let cpu = budget.cpu_instruction_cost();
     print_cost_result(cpu, budget.memory_bytes_cost(), 0, 0);
-    assert!(cpu <= 30_000_000, "dispute lifecycle CPU cost {} exceeded 30M limit", cpu);
+    assert!(
+        cpu <= 30_000_000,
+        "dispute lifecycle CPU cost {} exceeded 30M limit",
+        cpu
+    );
 }
 
 // -----------------------------------------------------------------------
@@ -218,15 +222,20 @@ fn cost_harness_create_and_invest() {
         test_env
             .client
             .create_campaign(&test_env.farmer, &test_env.token_id, &1_000, &9999999999);
-    let invest_res = test_env
-        .client
-        .try_invest(&test_env.investors.get(0).unwrap(), &campaign_id, &1_000);
+    let invest_res =
+        test_env
+            .client
+            .try_invest(&test_env.investors.get(0).unwrap(), &campaign_id, &1_000);
     assert!(invest_res.is_ok(), "invest must succeed");
 
     let budget = test_env.env.cost_estimate().budget();
     let cpu = budget.cpu_instruction_cost();
     print_cost_result(cpu, budget.memory_bytes_cost(), 0, 0);
-    assert!(cpu <= 30_000_000, "create_campaign + invest CPU cost {} exceeded 30M limit", cpu);
+    assert!(
+        cpu <= 30_000_000,
+        "create_campaign + invest CPU cost {} exceeded 30M limit",
+        cpu
+    );
 }
 
 // -----------------------------------------------------------------------
