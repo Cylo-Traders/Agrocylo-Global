@@ -68,6 +68,8 @@ import {
 
 const router = Router();
 
+class OpenOrderRaceLostError extends Error {}
+
 // GET /group-orders — list open group orders, paginated
 router.get(
   '/group-orders',
@@ -85,17 +87,32 @@ router.get(
       const cursorOrder = await prisma.groupOrder.findUnique({
         where: { id: cursor },
       });
-      // Only honor the cursor if it still resolves to an order that
-      // would appear in this listing; otherwise fall back to the first
-      // page rather than throwing off the `createdAt` comparison below.
-      if (cursorOrder && cursorOrder.status === 'OPEN') {
-        where.createdAt = { lt: cursorOrder.createdAt };
+      if (!cursorOrder || cursorOrder.status !== 'OPEN') {
+        problemDetail(
+          res,
+          req,
+          400,
+          'Invalid Cursor',
+          'The cursor is unknown or refers to an order that is no longer open',
+        );
+        return;
       }
+      where.AND = [
+        {
+          OR: [
+            { createdAt: { lt: cursorOrder.createdAt } },
+            {
+              createdAt: cursorOrder.createdAt,
+              id: { lt: cursor },
+            },
+          ],
+        },
+      ];
     }
 
     const orders = await prisma.groupOrder.findMany({
       where,
-      orderBy: { createdAt: 'desc' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: limit + 1,
     });
 
@@ -125,14 +142,24 @@ router.post(
 
     try {
       const result = await prisma.$transaction(async (tx) => {
-        // Pre-flight read: check existence, open status, and expiry
-        // before attempting the participant insert + atomic increment.
-        // The row is not locked here — the atomic update below is the
-        // concurrency boundary.
         const order = await tx.groupOrder.findUnique({ where: { id } });
         if (!order) {
           return { kind: 'not-found' as const };
         }
+
+        const existingParticipant =
+          await tx.groupOrderParticipant.findUnique({
+            where: {
+              groupOrderId_participantAddress: {
+                groupOrderId: id,
+                participantAddress: walletAddress,
+              },
+            },
+          });
+        if (existingParticipant) {
+          return { kind: 'already-joined' as const, order };
+        }
+
         if (order.status !== 'OPEN') {
           return { kind: 'closed' as const, order };
         }
@@ -142,9 +169,6 @@ router.post(
           return { kind: 'expired' as const, order };
         }
 
-        // Insert the participant row first. The unique constraint on
-        // (groupOrderId, participantAddress) prevents a second row for
-        // the same wallet — a duplicate raises P2002, caught below.
         await tx.groupOrderParticipant.create({
           data: {
             groupOrderId: id,
@@ -153,45 +177,38 @@ router.post(
           },
         });
 
-        // Issue #1559: atomic increment — the DB applies `+1` on the
-        // current stored value under a row lock. Two concurrent joins
-        // by distinct wallets therefore both land, and the final
-        // quantity equals the participant count. The WHERE clause
-        // `status: 'OPEN'` ensures a concurrent completion (another
-        // join that just flipped the row to COMPLETED) does not let
-        // this increment open the order again — if the row is no
-        // longer OPEN the update matches zero rows and returns null,
-        // which we surface as a 'completed-by-peer' outcome.
-        const updated = await tx.groupOrder.update({
+        const incremented = await tx.groupOrder.updateMany({
           where: { id, status: 'OPEN' },
           data: {
             currentQuantity: { increment: 1 },
           },
         });
+        if (incremented.count === 0) {
+          throw new OpenOrderRaceLostError();
+        }
 
-        // Derive the new status from the post-increment value. Using
-        // the value returned by `update` (not `order.currentQuantity
-        // + 1`) is essential: under concurrent load the DB value may
-        // already be higher than what the pre-flight read saw.
+        const updated = await tx.groupOrder.findUnique({ where: { id } });
+        if (!updated || updated.status !== 'OPEN') {
+          throw new OpenOrderRaceLostError();
+        }
         const nextStatus =
           updated.currentQuantity >= updated.targetQuantity
             ? 'COMPLETED'
             : 'OPEN';
 
-        // Flip to COMPLETED exactly once, only if this join reached
-        // the target. The check above is derived from the
-        // post-increment DB value, so only the join that takes
-        // quantity from (target - 1) to target triggers the flip; all
-        // subsequent concurrent joins already see COMPLETED and are
-        // blocked by the WHERE clause on the increment above.
         if (nextStatus === 'COMPLETED') {
-          const completed = await tx.groupOrder.update({
+          const completion = await tx.groupOrder.updateMany({
             where: { id, status: 'OPEN' },
             data: { status: 'COMPLETED' },
           });
-          // Another concurrent join may have already flipped it;
-          // return whichever snapshot we have.
-          return { kind: 'joined' as const, order: completed ?? updated };
+          if (completion.count === 0) {
+            throw new OpenOrderRaceLostError();
+          }
+          const completed = await tx.groupOrder.findUnique({ where: { id } });
+          if (!completed) {
+            throw new OpenOrderRaceLostError();
+          }
+          return { kind: 'joined' as const, order: completed };
         }
 
         return { kind: 'joined' as const, order: updated };
@@ -219,6 +236,13 @@ router.post(
         );
         return;
       }
+      if (result.kind === 'already-joined') {
+        jsonValidated(res, JoinGroupOrderResponseSchema, 200, {
+          ...result.order,
+          joined: false,
+        });
+        return;
+      }
 
       // Successful join: emit the versioned WS event so the live
       // progress bar on the list page updates for every connected
@@ -237,6 +261,27 @@ router.post(
         joined: true,
       });
     } catch (error) {
+      if (error instanceof OpenOrderRaceLostError) {
+        const current = await prisma.groupOrder.findUnique({ where: { id } });
+        if (!current) {
+          problemDetail(
+            res,
+            req,
+            404,
+            'Group Order Not Found',
+            `No group order with id ${id}`,
+          );
+          return;
+        }
+        problemDetail(
+          res,
+          req,
+          409,
+          'Conflict',
+          'This group order is no longer open',
+        );
+        return;
+      }
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
         error.code === 'P2002'
