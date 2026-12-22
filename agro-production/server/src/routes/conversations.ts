@@ -16,6 +16,7 @@ import { broadcastTo } from '../services/wsServer.js';
 import rateLimit from 'express-rate-limit';
 import { config } from '../config/index.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
+import { requireRole, type RoleRequest } from '../middleware/requireRole.js';
 
 const router = Router();
 
@@ -58,6 +59,10 @@ const BlockUserSchema = z.object({
 
 const ReportMessageSchema = z.object({
   reason: z.string().min(1).max(1000),
+});
+
+const ReviewMessageReportSchema = z.object({
+  outcome: z.enum(['DISMISSED', 'ACTION_TAKEN', 'ESCALATED']),
 });
 
 // Issue #1557: body for POST /conversations/:id/read. `messageId` is
@@ -1055,6 +1060,72 @@ router.post(
     });
 
     jsonValidated(res, MessageReportResponseSchema, 201, report);
+  }),
+);
+
+// Administrative report review workflow. requireWallet supplies the verified
+// session wallet and requireRole prevents reporters from reading/modifying
+// moderation data even if they know report ids.
+router.get(
+  '/admin/message-reports',
+  requireWallet,
+  requireRole('ADMIN'),
+  asyncHandler(async (_req: RoleRequest, res: Response) => {
+    const reports = await prisma.messageReport.findMany({
+      orderBy: { createdAt: 'desc' },
+      include: { message: { select: { id: true, conversationId: true, content: true, senderAddress: true, createdAt: true } } },
+    });
+    res.status(200).json(reports);
+  }),
+);
+
+router.get(
+  '/admin/message-reports/:id',
+  requireWallet,
+  requireRole('ADMIN'),
+  asyncHandler(async (req: RoleRequest, res: Response) => {
+    const report = await prisma.messageReport.findUnique({
+      where: { id: req.params.id },
+      include: { message: { select: { id: true, conversationId: true, content: true, senderAddress: true, createdAt: true } } },
+    });
+    if (!report) {
+      problemDetail(res, req, 404, 'Report Not Found', 'No message report with this id');
+      return;
+    }
+    res.status(200).json(report);
+  }),
+);
+
+router.patch(
+  '/admin/message-reports/:id/review',
+  requireWallet,
+  requireRole('ADMIN'),
+  validateBody(ReviewMessageReportSchema),
+  asyncHandler(async (req: RoleRequest, res: Response) => {
+    const report = await prisma.messageReport.findUnique({
+      where: { id: req.params.id },
+    });
+    if (!report) {
+      problemDetail(res, req, 404, 'Report Not Found', 'No message report with this id');
+      return;
+    }
+    const outcome = (req.body as z.infer<typeof ReviewMessageReportSchema>).outcome;
+    const reviewedAt = new Date();
+    const reviewedBy = req.walletAddress!;
+    const updated = await prisma.messageReport.update({
+      where: { id: req.params.id },
+      data: { status: outcome, reviewOutcome: outcome, reviewedBy, reviewedAt },
+    });
+    await prisma.adminAuditLog.create({
+      data: {
+        actorAddress: reviewedBy,
+        action: 'message_report_reviewed',
+        resourceType: 'message_report',
+        resourceId: report.id,
+        details: { outcome },
+      },
+    });
+    res.status(200).json(updated);
   }),
 );
 

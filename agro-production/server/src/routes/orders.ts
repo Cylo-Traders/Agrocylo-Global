@@ -26,6 +26,9 @@ import {
   getCachedResponse,
   getIdempotencyKey,
   setCachedResponse,
+  reserveIdempotencyKey,
+  releaseIdempotencyKey,
+  isBodyMismatch,
 } from '../middleware/idempotency.js';
 import logger from '../config/logger.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
@@ -117,7 +120,28 @@ router.post(
 
       const cached = await getCachedResponse(scopedKey);
       if (cached) {
+        if (isBodyMismatch(cached, req.body)) {
+          problemDetail(res, req, 409, 'Idempotency Conflict', 'Idempotency key was already used with a different request');
+          return;
+        }
         res.status(cached.status).json(cached.body);
+        return;
+      }
+
+      if (!(await reserveIdempotencyKey(scopedKey))) {
+        for (let attempt = 0; attempt < 20; attempt++) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          const replay = await getCachedResponse(scopedKey);
+          if (replay) {
+            if (isBodyMismatch(replay, req.body)) {
+              problemDetail(res, req, 409, 'Idempotency Conflict', 'Idempotency key was already used with a different request');
+              return;
+            }
+            res.status(replay.status).json(replay.body);
+            return;
+          }
+        }
+        problemDetail(res, req, 409, 'Idempotency In Progress', 'A request with this idempotency key is still being processed');
         return;
       }
 
@@ -132,6 +156,7 @@ router.post(
           'Campaign Not Found',
           `No campaign with id ${campaignId}`,
         );
+        await releaseIdempotencyKey(scopedKey);
         return;
       }
       if (
@@ -145,6 +170,7 @@ router.post(
           'Campaign Not Accepting Orders',
           `Campaign status is ${campaign.status}`,
         );
+        await releaseIdempotencyKey(scopedKey);
         return;
       }
 
@@ -186,9 +212,15 @@ router.post(
       });
 
       const response = order;
-      await setCachedResponse(scopedKey, 201, response);
+      await setCachedResponse(scopedKey, 201, response, req.body);
+      await releaseIdempotencyKey(scopedKey);
       jsonValidated(res, OrderSchema, 201, response);
     } catch (error) {
+      const buyerAddress = req.walletAddress;
+      const idempotencyKey = getIdempotencyKey(req);
+      if (buyerAddress && idempotencyKey) {
+        await releaseIdempotencyKey(`orders:${buyerAddress}:${idempotencyKey}`);
+      }
       logger.error('[POST /orders] Failed to create order', { error });
       problemDetail(
         res,

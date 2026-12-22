@@ -73,6 +73,7 @@ export class WsServer {
   private readonly wss: WebSocketServer;
   private readonly maxQueueDepth = 100;
   private readonly clientQueues = new WeakMap<WebSocket, string[]>();
+  private readonly clientSendInFlight = new WeakMap<WebSocket, boolean>();
   private readonly clientMetadata = new WeakMap<WebSocket, ClientSocket>();
 
   constructor(server: Server, path: string = '/ws') {
@@ -334,20 +335,25 @@ export class WsServer {
 
   private flushQueue(client: WebSocket, type: WsEventType): void {
     const queue = this.clientQueues.get(client);
-    if (!queue || queue.length === 0) return;
+    if (!queue || queue.length === 0 || this.clientSendInFlight.get(client)) return;
 
     const message = queue[0];
+    this.clientSendInFlight.set(client, true);
     client.send(message, (error: Error | undefined) => {
+      this.clientSendInFlight.set(client, false);
       if (error) {
         logger.debug('WebSocket delivery failed', {
           type,
           error: error.message,
         });
-      } else {
+        process.nextTick(() => this.flushQueue(client, type));
+        return;
+      }
+      if (queue[0] === message) {
         queue.shift();
-        if (queue.length > 0) {
-          process.nextTick(() => this.flushQueue(client, type));
-        }
+      }
+      if (queue.length > 0) {
+        process.nextTick(() => this.flushQueue(client, type));
       }
     });
   }
