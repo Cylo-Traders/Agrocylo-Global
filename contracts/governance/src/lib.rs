@@ -156,6 +156,10 @@ pub enum DataKey {
     SchemaVersion,
     /// Set of approved target contract addresses for cross-contract proposals (Issue #1566).
     ApprovedTargets,
+    /// Number of proposals currently in `Voting` that have not been queued or
+    /// rejected yet (Issue #1568 / #1629). Appended last so existing variants
+    /// keep their encoding; an absent entry on deployed state reads as 0.
+    ActiveVotingCount,
 }
 
 /// Current on-chain storage layout version. Bump when a stored `#[contracttype]`
@@ -180,6 +184,11 @@ const INSTANCE_TTL_EXTEND: u32 = 100_000;
 
 // Issue #851: Enforce minimum timelock (24 hours).
 const MIN_TIMELOCK_DELAY_SECS: u64 = 86400;
+
+/// Issue #1631: maximum number of approved cross-contract proposal targets.
+/// `validate_proposal_target` scans this list on every proposal, so bounding
+/// it keeps proposal creation cost constant as the allowlist is edited.
+pub const MAX_APPROVED_TARGETS: u32 = 20;
 
 // Extend instance storage TTL to prevent archival (Issue #777).
 fn bump_instance(env: &Env) {
@@ -845,13 +854,17 @@ impl GovernanceContract {
             .unwrap_or(0)
     }
 
+    /// Page through proposals. `start` is a 1-indexed proposal id and at most
+    /// `limit` (1..=50) proposals are returned, so `start=1, limit=10` yields
+    /// ids 1..=10. `start == 0` is rejected with `InvalidConfig` (ids begin at
+    /// 1), and a `start` beyond the proposal count returns an empty page.
     pub fn list_proposals(
         env: Env,
         start: u64,
         limit: u64,
     ) -> Result<Vec<Proposal>, GovernanceError> {
         let max_limit: u64 = 50;
-        if limit == 0 || limit > max_limit {
+        if start == 0 || limit == 0 || limit > max_limit {
             return Err(GovernanceError::InvalidConfig);
         }
         let count: u64 = env
@@ -860,11 +873,9 @@ impl GovernanceContract {
             .get(&DataKey::ProposalCount)
             .unwrap_or(0);
         let mut result: Vec<Proposal> = Vec::new(&env);
-        let end = count.min(start.saturating_add(limit));
+        // `limit >= 1` here, so `start + limit - 1` is the last id of the page.
+        let end = count.min(start.saturating_add(limit - 1));
         for id in start..=end {
-            if id == 0 {
-                continue;
-            }
             if let Some(p) = env
                 .storage()
                 .persistent()
@@ -910,7 +921,10 @@ impl GovernanceContract {
     }
 
     /// Register the set of approved target contract addresses for cross-contract proposals.
-    /// Admin-only. Replaces the full set on each call (Issue #1566).
+    /// Admin-only. Replaces the full set on each call (Issue #1566). The set
+    /// holds at most `MAX_APPROVED_TARGETS` (20) addresses and must not contain
+    /// duplicates; otherwise the call fails with `InvalidConfig` and the
+    /// existing set is left unchanged (Issue #1631).
     pub fn set_approved_targets(
         env: Env,
         caller: Address,
@@ -920,6 +934,17 @@ impl GovernanceContract {
         let admin = read_admin(&env)?;
         if caller != admin {
             return Err(GovernanceError::NotAdmin);
+        }
+        if targets.len() > MAX_APPROVED_TARGETS {
+            return Err(GovernanceError::InvalidConfig);
+        }
+        for i in 0..targets.len() {
+            let a = targets.get_unchecked(i);
+            for j in (i + 1)..targets.len() {
+                if a == targets.get_unchecked(j) {
+                    return Err(GovernanceError::InvalidConfig);
+                }
+            }
         }
         env.storage()
             .instance()
@@ -946,15 +971,40 @@ fn voter_weight(env: &Env, voter: &Address) -> u64 {
         .unwrap_or(0)
 }
 
-/// Issue #1247 / Issue #1568: O(1) check whether any proposal is currently
-/// accepting votes. The counter is incremented when a proposal enters the
-/// Voting state and decremented when it leaves (queued, rejected, or cancelled).
+/// Issue #1247 / Issue #1568 / Issue #1630: O(1) check whether any proposal can
+/// still accept votes. The counter is incremented when a proposal enters the
+/// Voting state and decremented when `queue` moves it out (queued or
+/// rejected), but an expired proposal stays in `Voting` until someone queues
+/// it. To keep voter weights from being locked indefinitely by such a
+/// proposal, a nonzero counter only locks while the voting window is open.
+/// `voting_period_secs` is fixed for every proposal, so the newest proposal
+/// always has the latest `voting_ends_at`: once it has expired (or left
+/// `Voting`), every earlier proposal has expired too. `vote` accepts votes up
+/// to and including `voting_ends_at`, so the lock mirrors that boundary.
 fn any_proposal_accepting_votes(env: &Env) -> bool {
-    env.storage()
+    let active: u64 = env
+        .storage()
         .instance()
         .get::<_, u64>(&DataKey::ActiveVotingCount)
-        .unwrap_or(0)
-        > 0
+        .unwrap_or(0);
+    if active == 0 {
+        return false;
+    }
+    let latest_id: u64 = env
+        .storage()
+        .instance()
+        .get(&DataKey::ProposalCount)
+        .unwrap_or(0);
+    match env
+        .storage()
+        .persistent()
+        .get::<_, Proposal>(&DataKey::Proposal(latest_id))
+    {
+        Some(p) => {
+            p.status == ProposalStatus::Voting && env.ledger().timestamp() <= p.voting_ends_at
+        }
+        None => false,
+    }
 }
 
 fn increment_active_voting(env: &Env) {
