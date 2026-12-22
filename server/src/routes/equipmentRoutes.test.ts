@@ -93,6 +93,58 @@ describe('Equipment Marketplace routes & deposit settlement (Issues #657, #1546)
     expect(res.body.listingType).toBe('EQUIPMENT_RENTAL');
   });
 
+  it('rejects deposit amount with more than 7 fractional digits', async () => {
+    const res = await request(app)
+      .post('/equipment/listings')
+      .set('Authorization', bearer(OWNER_WALLET, 'FARMER'))
+      .send({
+        ownerWallet: OWNER_WALLET,
+        title: 'Tractor Rental',
+        listingType: 'EQUIPMENT_RENTAL',
+        pricePerUnit: '50.00',
+        depositAmount: '1.00000001',
+        currency: 'XLM',
+        unit: 'day',
+      });
+
+    expect(res.status).toBe(400);
+    expect(res.body.detail).toContain('precision');
+  });
+
+  it('accepts deposit amount with exactly 7 fractional digits', async () => {
+    const res = await request(app)
+      .post('/equipment/listings')
+      .set('Authorization', bearer(OWNER_WALLET, 'FARMER'))
+      .send({
+        ownerWallet: OWNER_WALLET,
+        title: 'Tractor Rental',
+        listingType: 'EQUIPMENT_RENTAL',
+        pricePerUnit: '50.00',
+        depositAmount: '1.1234567',
+        currency: 'XLM',
+        unit: 'day',
+      });
+
+    expect(res.status).toBe(201);
+  });
+
+  it('accepts whole number deposit amount', async () => {
+    const res = await request(app)
+      .post('/equipment/listings')
+      .set('Authorization', bearer(OWNER_WALLET, 'FARMER'))
+      .send({
+        ownerWallet: OWNER_WALLET,
+        title: 'Tractor Rental',
+        listingType: 'EQUIPMENT_RENTAL',
+        pricePerUnit: '50.00',
+        depositAmount: '100',
+        currency: 'XLM',
+        unit: 'day',
+      });
+
+    expect(res.status).toBe(201);
+  });
+
   it('POST /equipment/rent creates rental with HELD deposit status', async () => {
     vi.mocked(prisma.equipmentListing.findUnique).mockResolvedValue({
       id: 'el-1',

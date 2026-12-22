@@ -527,26 +527,88 @@ router.get(
   requireWallet,
   validateParams(ConversationIdParamSchema),
   validateQuery(MessageSearchSchema),
-  validateResponse(z.array(MessageResponseSchema)),
+  validateResponse(MessageListResponseSchema),
   asyncHandler(async (req: WalletRequest, res: Response) => {
     const { id } = req.params;
     const { q } = req.query as unknown as z.infer<typeof MessageSearchSchema>;
+    const { cursor, limit = 20 } = req.query as unknown as {
+      cursor?: string;
+      limit?: number;
+    };
     const participantCheck = await checkParticipant(id, req.walletAddress!);
     if (!participantCheck) {
       problemDetail(res, req, 403, 'Forbidden', 'You do not have access to this conversation');
       return;
     }
 
-    const messages = await prisma.message.findMany({
-      where: {
-        conversationId: id,
-        deletedAt: null,
-        content: { contains: q, mode: 'insensitive' },
-      },
-      orderBy: { createdAt: 'asc' },
-      take: 100,
+    const orderBy = { createdAt: 'asc' as const };
+
+    let skip = 0;
+    let cursorWhere: Prisma.MessageWhereInput | undefined;
+    if (cursor) {
+      const cursorMessage = await prisma.message.findUnique({
+        where: { id: cursor },
+      });
+      if (cursorMessage && cursorMessage.conversationId !== id) {
+        problemDetail(
+          res,
+          req,
+          400,
+          'Invalid Cursor',
+          'This pagination cursor was not issued for this conversation',
+        );
+        return;
+      }
+      if (cursorMessage) {
+        skip = 1;
+        cursorWhere = {
+          createdAt: {
+            lt: cursorMessage.createdAt,
+          },
+        };
+      }
+    }
+
+    const [messages, totalCount] = await prisma.$transaction([
+      prisma.message.findMany({
+        where: {
+          ...(cursorWhere
+            ? {
+                OR: [
+                  { content: { contains: q, mode: 'insensitive' } },
+                  { createdAt: { lt: cursorMessage.createdAt } },
+                ],
+              }
+            : {
+                content: { contains: q, mode: 'insensitive' },
+              }),
+          conversationId: id,
+          deletedAt: null,
+        },
+        orderBy,
+        skip,
+        take: limit + 1,
+      }),
+      prisma.message.count({
+        where: {
+          conversationId: id,
+          deletedAt: null,
+          content: { contains: q, mode: 'insensitive' },
+        },
+      }),
+    ]);
+
+    let nextCursor: string | undefined;
+    if (messages.length > limit) {
+      nextCursor = messages[limit].id;
+      messages.pop();
+    }
+
+    jsonValidated(res, MessageListResponseSchema, 200, {
+      messages,
+      nextCursor,
+      totalCount,
     });
-    jsonValidated(res, z.array(MessageResponseSchema), 200, messages);
   }),
 );
 
