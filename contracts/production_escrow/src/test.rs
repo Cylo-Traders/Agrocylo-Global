@@ -4903,14 +4903,8 @@ fn test_1276_rejected_fund_rolls_back_order_and_balances() {
     // No funded flag set, no count incremented.
     let order_after = t.client.get_split_order(&order_id);
     assert_eq!(order_after.funded_count, 0);
-    assert_eq!(
-        order_after.funded.get(t.buyer.clone()).unwrap_or(false),
-        false
-    );
-    assert_eq!(
-        order_after.funded.get(co_buyer.clone()).unwrap_or(false),
-        false
-    );
+    assert!(!order_after.funded.get(t.buyer.clone()).unwrap_or(false));
+    assert!(!order_after.funded.get(co_buyer.clone()).unwrap_or(false));
 
     // No tokens moved: the Soroban host rolls back the inner fake-token
     // transfer when the outer entry point returns Err.

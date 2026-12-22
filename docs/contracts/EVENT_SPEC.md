@@ -102,6 +102,18 @@ Emitted after a batch refund operation completes.
 - **Data:** `(u64, u32, i128)` (campaign_id, count, total_refunded)
 - **Source:** `production_escrow::batch_refund_investors()`
 
+#### `campaign:prov_pend`
+Emitted when a campaign's harvest batch could not be written to the registry, at harvest time or on a retry.
+- **Topic:** `["campaign", "prov_pend"]`
+- **Data:** `(u64, ProvenanceStatus, u32)` (campaign_id, status, failed attempts so far)
+- **Source:** `production_escrow::mark_harvest()`, `production_escrow::sync_campaign_provenance()`
+
+#### `campaign:prov_sync`
+Emitted when a retry brings a pending harvest back in sync with the registry.
+- **Topic:** `["campaign", "prov_sync"]`
+- **Data:** `(u64,)` (campaign_id)
+- **Source:** `production_escrow::sync_campaign_provenance()`
+
 ---
 
 ### Order Events
@@ -123,6 +135,18 @@ Emitted after a batch refund of expired orders completes.
 - **Topic:** `["order", "batch_ref"]`
 - **Data:** `(u32, i128)` (count, total_refunded)
 - **Source:** `production_escrow::batch_refund_orders()`
+
+#### `order:prov_pend`
+Emitted when a confirmed order could not be linked to its harvest batch, at confirmation time or on a retry.
+- **Topic:** `["order", "prov_pend"]`
+- **Data:** `(u64, ProvenanceStatus, u32)` (order_id, status, failed attempts so far)
+- **Source:** `production_escrow::confirm_order()`, `production_escrow::sync_order_provenance()`
+
+#### `order:prov_sync`
+Emitted when a retry links a pending order to its harvest batch.
+- **Topic:** `["order", "prov_sync"]`
+- **Data:** `(u64,)` (order_id)
+- **Source:** `production_escrow::sync_order_provenance()`
 
 ---
 

@@ -3,7 +3,7 @@ extern crate std;
 use soroban_sdk::{
     testutils::{Address as _, Events, Ledger, LedgerInfo},
     token::{Client as TokenClient, StellarAssetClient},
-    vec, Address, Env,
+    vec, Address, Env, String,
 };
 
 use production_escrow_v2::{
@@ -67,6 +67,17 @@ fn setup() -> TestEnv<'static> {
         farmer,
         depositor,
     }
+}
+
+fn mark_harvest(t: &TestEnv<'_>, campaign_id: u64) {
+    t.escrow.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &campaign_id,
+        &String::from_str(&t.env, "Maize"),
+        &100,
+        &String::from_str(&t.env, "kg"),
+    );
 }
 
 fn set_ledger_timestamp(env: &Env, timestamp: u64) {
@@ -165,7 +176,7 @@ fn test_mixed_outcome_basket_partial_failure_does_not_block_settled_payout() {
 
     // Move c1 through production and settle it.
     t.escrow.start_production(&t.farmer, &c1);
-    t.escrow.mark_harvest(&t.farmer, &t.attester, &c1);
+    mark_harvest(&t, c1);
     t.escrow.settle(&t.farmer, &c1);
 
     // Expire c2's deadline and finalize it as failed.
@@ -239,7 +250,7 @@ fn test_staggered_settlement_across_multiple_claims_pays_full_fair_share() {
 
     // Settle campaign A only, then depositor A claims promptly.
     t.escrow.start_production(&t.farmer, &c1);
-    t.escrow.mark_harvest(&t.farmer, &t.attester, &c1);
+    mark_harvest(&t, c1);
     t.escrow.settle(&t.farmer, &c1);
 
     let payout_a1 = t.basket.claim_basket_returns(&t.depositor, &basket_id);
@@ -255,11 +266,11 @@ fn test_staggered_settlement_across_multiple_claims_pays_full_fair_share() {
 
     // Now settle campaigns B and C too.
     t.escrow.start_production(&t.farmer, &c2);
-    t.escrow.mark_harvest(&t.farmer, &t.attester, &c2);
+    mark_harvest(&t, c2);
     t.escrow.settle(&t.farmer, &c2);
 
     t.escrow.start_production(&t.farmer, &c3);
-    t.escrow.mark_harvest(&t.farmer, &t.attester, &c3);
+    mark_harvest(&t, c3);
     t.escrow.settle(&t.farmer, &c3);
 
     // Depositor B claims once, after everything has settled.
@@ -847,7 +858,7 @@ fn test_event_schema_version_full_lifecycle() {
     t.basket.fund_basket(&t.depositor, &basket_id);
 
     t.escrow.start_production(&t.farmer, &c1);
-    t.escrow.mark_harvest(&t.farmer, &t.attester, &c1);
+    mark_harvest(&t, c1);
     t.escrow.settle(&t.farmer, &c1);
 
     t.basket.claim_basket_returns(&t.depositor, &basket_id);

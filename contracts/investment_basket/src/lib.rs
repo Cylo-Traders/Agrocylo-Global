@@ -20,7 +20,7 @@
 use soroban_sdk::{
     auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation},
     contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, BytesN, Env,
-    Error as HostError, IntoVal, Symbol, Val, Vec,
+    Error as HostError, IntoVal, Symbol, Val, Vec, I256,
 };
 
 // ---------------------------------------------------------------------------
@@ -49,6 +49,9 @@ pub enum BasketError {
 
     NotDepositor = 30,
     NothingToClaim = 31,
+    /// Issue #1639: the basket's own token balance went *down* across an
+    /// escrow claim/refund call. Aborting rolls the outflow back.
+    InvalidBalanceChange = 32,
 
     WithdrawTooEarly = 40,
     NothingToWithdraw = 41,
@@ -709,11 +712,15 @@ impl InvestmentBasketContract {
                     .checked_sub(allocated)
                     .ok_or(BasketError::InvalidAmount)?
             } else {
-                basket
-                    .total_deposit
-                    .checked_mul(c.weight_bps as i128)
-                    .ok_or(BasketError::InvalidAmount)?
-                    / BPS_DENOM as i128
+                // Issue #1638: full-precision, so any deposit the basket
+                // accepted can also be split.
+                mul_div(
+                    &env,
+                    basket.total_deposit,
+                    c.weight_bps as i128,
+                    BPS_DENOM as i128,
+                )
+                .ok_or(BasketError::InvalidAmount)?
             };
             if share > 0 {
                 if escrow_client::try_invest(
@@ -862,7 +869,9 @@ impl InvestmentBasketContract {
             if c.swept {
                 continue;
             }
-            if let Some(collected) = sweep_constituent(&env, &basket.escrow_contract, &c, &basket.token) {
+            if let Some(collected) =
+                sweep_constituent(&env, &basket.escrow_contract, &c, &basket.token)?
+            {
                 c.collected_amount = collected;
                 c.swept = true;
                 basket.total_collected = basket
@@ -884,11 +893,15 @@ impl InvestmentBasketContract {
         let claim_key = DataKey::Claimed(basket_id, depositor.clone());
         let already_paid: i128 = env.storage().persistent().get(&claim_key).unwrap_or(0);
 
-        let fair_share = basket
-            .total_collected
-            .checked_mul(deposit_amount)
-            .ok_or(BasketError::NothingToClaim)?
-            / basket.total_deposit;
+        // Issue #1638: full-precision. `deposit_amount <= total_deposit`, so
+        // the result never exceeds `total_collected` and always fits.
+        let fair_share = mul_div(
+            &env,
+            basket.total_collected,
+            deposit_amount,
+            basket.total_deposit,
+        )
+        .ok_or(BasketError::NothingToClaim)?;
         let payout = fair_share
             .checked_sub(already_paid)
             .ok_or(BasketError::NothingToClaim)?;
@@ -1010,44 +1023,62 @@ fn save_basket(env: &Env, b: &Basket) {
         .extend_ttl(&DataKey::Basket(b.id), TTL_THRESHOLD, TTL_EXTEND);
 }
 
-/// Attempt to collect from a single constituent campaign: try claim_returns
-/// first (Settled campaigns), then refund (Failed campaigns). Returns None
-/// if the campaign is still active or nothing was collectible, so the caller
-/// can skip it without failing the whole batch.
+/// Computes `floor(a * b / denom)` without losing results to intermediate
+/// overflow (Issue #1638): products that do not fit in `i128` are evaluated
+/// in 256 bits. Returns `None` only for a zero denominator or when the final
+/// quotient itself is not representable.
 ///
-/// Issue #1570: balance delta is measured rather than trusting the reported
-/// amount, defending against fee-on-transfer tokens and misbehaving escrows.
+/// Because of this no deposit cap is needed: `weight_bps <= BPS_DENOM` and
+/// `deposit <= total_deposit`, so every split and every fair share is bounded
+/// by an amount that already fits in `i128`.
+///
+/// Mirrored in `production_escrow`; keep the two in step.
+fn mul_div(env: &Env, a: i128, b: i128, denom: i128) -> Option<i128> {
+    if let Some(product) = a.checked_mul(b) {
+        return product.checked_div(denom);
+    }
+    if denom == 0 {
+        return None;
+    }
+    I256::from_i128(env, a)
+        .mul(&I256::from_i128(env, b))
+        .div(&I256::from_i128(env, denom))
+        .to_i128()
+}
+
+/// Attempt to collect from a single constituent campaign: try claim_returns
+/// first (Settled campaigns), then refund (Failed campaigns). Returns
+/// `Ok(None)` if the campaign is still active or nothing was received, so the
+/// caller can skip it without failing the whole batch.
+///
+/// The balance delta is the only source of truth (Issues #1570, #1639). The
+/// amount the escrow *reports* is ignored entirely: a fee-on-transfer token
+/// makes it too high, and a non-standard escrow can report zero while still
+/// transferring tokens, which must be credited rather than stranded.
+///
+/// A negative delta means the call drained the basket. That is an error, not
+/// a skip, so the transaction reverts and the outflow is undone.
 fn sweep_constituent(
     env: &Env,
     escrow_contract: &Address,
     constituent: &BasketConstituent,
     token: &Address,
-) -> Option<i128> {
+) -> Result<Option<i128>, BasketError> {
     let token_client = token::Client::new(env, token);
     let balance_before: i128 = token_client.balance(&env.current_contract_address());
 
-    let reported = if let Some(amount) =
-        escrow_client::try_claim_returns(env, escrow_contract, constituent.campaign_id)
-    {
-        if amount > 0 { amount } else { 0 }
-    } else if let Some(amount) =
-        escrow_client::try_refund(env, escrow_contract, constituent.campaign_id)
-    {
-        if amount > 0 { amount } else { 0 }
-    } else {
-        return None;
-    };
-
-    if reported == 0 {
-        return None;
+    if !escrow_client::try_claim_returns(env, escrow_contract, constituent.campaign_id) {
+        escrow_client::try_refund(env, escrow_contract, constituent.campaign_id);
     }
 
     let balance_after: i128 = token_client.balance(&env.current_contract_address());
-    let delta = balance_after.checked_sub(balance_before).unwrap_or(0);
-    if delta <= 0 {
-        return None;
+    let delta = balance_after
+        .checked_sub(balance_before)
+        .ok_or(BasketError::InvalidBalanceChange)?;
+    if delta < 0 {
+        return Err(BasketError::InvalidBalanceChange);
     }
-    Some(delta)
+    Ok((delta > 0).then_some(delta))
 }
 
 /// Minimal production_escrow client for cross-contract calls. Uses
@@ -1106,27 +1137,30 @@ mod escrow_client {
             .is_some()
     }
 
-    pub fn try_claim_returns(env: &Env, escrow: &Address, campaign_id: u64) -> Option<i128> {
+    /// Returns whether the call succeeded. The reported amount is deliberately
+    /// not surfaced — see `sweep_constituent`.
+    pub fn try_claim_returns(env: &Env, escrow: &Address, campaign_id: u64) -> bool {
         let func = Symbol::new(env, "claim_returns");
         let mut args: Vec<Val> = Vec::new(env);
         args.push_back(env.current_contract_address().into_val(env));
         args.push_back(campaign_id.into_val(env));
-        env.try_invoke_contract::<i128, soroban_sdk::Error>(escrow, &func, args)
-            .ok()
-            .and_then(|r| r.ok())
+        env.try_invoke_contract::<Val, soroban_sdk::Error>(escrow, &func, args)
+            .is_ok()
     }
 
-    pub fn try_refund(env: &Env, escrow: &Address, campaign_id: u64) -> Option<i128> {
+    /// Same contract as `try_claim_returns`.
+    pub fn try_refund(env: &Env, escrow: &Address, campaign_id: u64) -> bool {
         let func = Symbol::new(env, "refund");
         let mut args: Vec<Val> = Vec::new(env);
         args.push_back(env.current_contract_address().into_val(env));
         args.push_back(campaign_id.into_val(env));
-        env.try_invoke_contract::<i128, soroban_sdk::Error>(escrow, &func, args)
-            .ok()
-            .and_then(|r| r.ok())
+        env.try_invoke_contract::<Val, soroban_sdk::Error>(escrow, &func, args)
+            .is_ok()
     }
 }
 
+#[cfg(test)]
+mod accounting_tests;
 #[cfg(test)]
 mod invariant_tests;
 #[cfg(test)]

@@ -112,6 +112,7 @@ There is no `write_order()` helper in this crate; the helper reference in
 | `Contribution(campaign_id, investor)` | Persistent | invest, claim_returns (read), refund (read), batch_refund_investors |
 | `Claimed(campaign_id, investor)` | Persistent | claim_returns, refund, batch_refund_investors |
 | `Order(id)` | Persistent | create_order, confirm_order, batch_refund_orders |
+| `CampaignProvenancePending(campaign_id)`, `OrderProvenancePending(order_id)` | Persistent | every failed registry sync (`mark_harvest`, `confirm_order`, `sync_*_provenance`); removed once synced. If one is archived, `sync_*_provenance` still works after restoring it (Issue #1637) |
 | `MilestoneConfigs(campaign_id)` | Persistent | ⚠️ **not extended** (written once in `set_milestone_configs`) — tracked as a follow-up gap |
 
 ### Outstanding gaps
