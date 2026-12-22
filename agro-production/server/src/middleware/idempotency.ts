@@ -20,6 +20,8 @@ export interface IdempotencyStore {
   get(key: string): Promise<CachedResponse | null>;
   set(key: string, value: CachedResponse): Promise<void>;
   delete(key: string): Promise<void>;
+  reserve(key: string, ttlMs: number): Promise<boolean>;
+  release(key: string): Promise<void>;
 }
 
 export interface IdempotencyRequest extends Request {
@@ -29,6 +31,7 @@ export interface IdempotencyRequest extends Request {
 
 class MemoryStore implements IdempotencyStore {
   private cache = new Map<string, CachedResponse>();
+  private reservations = new Map<string, number>();
   private sweeper: NodeJS.Timeout;
 
   constructor() {
@@ -42,6 +45,9 @@ class MemoryStore implements IdempotencyStore {
     const now = Date.now();
     for (const [key, value] of this.cache) {
       if (now - value.timestamp > CACHE_TTL_MS) this.cache.delete(key);
+    }
+    for (const [key, expiresAt] of this.reservations) {
+      if (expiresAt <= now) this.reservations.delete(key);
     }
   }
 
@@ -64,6 +70,19 @@ class MemoryStore implements IdempotencyStore {
     this.cache.delete(key);
     return Promise.resolve();
   }
+
+  reserve(key: string, ttlMs: number): Promise<boolean> {
+    const now = Date.now();
+    const expiresAt = this.reservations.get(key);
+    if (expiresAt !== undefined && expiresAt > now) return Promise.resolve(false);
+    this.reservations.set(key, now + ttlMs);
+    return Promise.resolve(true);
+  }
+
+  release(key: string): Promise<void> {
+    this.reservations.delete(key);
+    return Promise.resolve();
+  }
 }
 
 class RedisStore implements IdempotencyStore {
@@ -77,6 +96,7 @@ class RedisStore implements IdempotencyStore {
         value: string,
         mode: 'PX',
         ttl: number,
+        nx?: 'NX',
       ): Promise<unknown>;
       del(key: string): Promise<unknown>;
     },
@@ -98,6 +118,21 @@ class RedisStore implements IdempotencyStore {
 
   async delete(key: string): Promise<void> {
     await this.client.del(key);
+  }
+
+  async reserve(key: string, ttlMs: number): Promise<boolean> {
+    const result = await this.client.set(
+      `idempotency:reservation:${key}`,
+      '1',
+      'PX',
+      ttlMs,
+      'NX',
+    );
+    return result === 'OK';
+  }
+
+  async release(key: string): Promise<void> {
+    await this.client.del(`idempotency:reservation:${key}`);
   }
 }
 
@@ -163,17 +198,29 @@ export async function setCachedResponse(
   key: string,
   status: number,
   body: unknown,
+  requestBody: unknown = body,
 ): Promise<void> {
   await store.set(key, {
     status,
     body,
-    bodyHash: hashBody(body),
+    bodyHash: hashBody(requestBody),
     timestamp: Date.now(),
   });
 }
 
 export async function clearIdempotencyCache(key: string): Promise<void> {
   await store.delete(key);
+}
+
+export async function reserveIdempotencyKey(
+  key: string,
+  ttlMs = 30_000,
+): Promise<boolean> {
+  return store.reserve(key, ttlMs);
+}
+
+export async function releaseIdempotencyKey(key: string): Promise<void> {
+  await store.release(key);
 }
 
 /**

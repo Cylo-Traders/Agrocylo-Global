@@ -160,12 +160,15 @@ pub enum DataKey {
     /// rejected yet (Issue #1568 / #1629). Appended last so existing variants
     /// keep their encoding; an absent entry on deployed state reads as 0.
     ActiveVotingCount,
+    /// Records that an upgrade reconciliation of ActiveVotingCount completed.
+    /// Appended to preserve existing storage variant encodings.
+    ActiveVotingMigrationComplete,
 }
 
 /// Current on-chain storage layout version. Bump when a stored `#[contracttype]`
 /// gains/loses/reshapes a field, and extend `migrate` to translate existing
 /// entries — see `docs/CONTRACT_UPGRADES.md`.
-const CURRENT_SCHEMA_VERSION: u32 = 1;
+const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 // ---------------------------------------------------------------------------
 // Events
@@ -253,6 +256,12 @@ impl GovernanceContract {
         env.storage()
             .instance()
             .set(&DataKey::SchemaVersion, &CURRENT_SCHEMA_VERSION);
+        env.storage()
+            .instance()
+            .set(&DataKey::ActiveVotingCount, &0u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::ActiveVotingMigrationComplete, &true);
         Ok(())
     }
 
@@ -277,6 +286,9 @@ impl GovernanceContract {
         let admin = read_admin(&env)?;
         if admin_caller != admin {
             return Err(GovernanceError::NotVoter);
+        }
+        if !active_voting_migration_ready(&env) {
+            return Err(GovernanceError::VoterWeightLocked);
         }
         if any_proposal_accepting_votes(&env) {
             return Err(GovernanceError::VoterWeightLocked);
@@ -746,11 +758,13 @@ impl GovernanceContract {
                 .instance()
                 .get(&DataKey::SchemaVersion)
                 .unwrap_or(0);
-            if stored < CURRENT_SCHEMA_VERSION {
-                env.storage()
-                    .instance()
-                    .set(&DataKey::SchemaVersion, &CURRENT_SCHEMA_VERSION);
-            }
+            reconcile_active_voting(env);
+            env.storage()
+                .instance()
+                .set(&DataKey::SchemaVersion, &CURRENT_SCHEMA_VERSION);
+            env.storage()
+                .instance()
+                .set(&DataKey::ActiveVotingMigrationComplete, &true);
             // Issue #1574: emit migration event after state write.
             env.events().publish(
                 (t_governance(), symbol_short!("migrated")),
@@ -1005,6 +1019,49 @@ fn any_proposal_accepting_votes(env: &Env) -> bool {
         }
         None => false,
     }
+}
+
+fn active_voting_migration_ready(env: &Env) -> bool {
+    let schema: u32 = env
+        .storage()
+        .instance()
+        .get(&DataKey::SchemaVersion)
+        .unwrap_or(0);
+    schema >= CURRENT_SCHEMA_VERSION
+        && env
+            .storage()
+            .instance()
+            .get(&DataKey::ActiveVotingMigrationComplete)
+            .unwrap_or(false)
+        && env
+            .storage()
+            .instance()
+            .has(&DataKey::ActiveVotingCount)
+}
+
+fn reconcile_active_voting(env: &Env) {
+    let proposal_count = env
+        .storage()
+        .instance()
+        .get(&DataKey::ProposalCount)
+        .unwrap_or(0u64);
+    let mut active = 0u64;
+    let mut proposal_id = 1u64;
+    while proposal_id <= proposal_count {
+        if let Some(proposal) = env
+            .storage()
+            .persistent()
+            .get::<_, Proposal>(&DataKey::Proposal(proposal_id))
+        {
+            if proposal.status == ProposalStatus::Voting {
+                active += 1;
+            }
+        }
+        proposal_id += 1;
+    }
+    env.storage()
+        .instance()
+        .set(&DataKey::ActiveVotingCount, &active);
 }
 
 fn increment_active_voting(env: &Env) {
