@@ -81,13 +81,21 @@ router.get(
       limit: number;
     };
 
-    const where: Prisma.GroupOrderWhereInput = { status: 'OPEN' };
+    const now = new Date();
+    const where: Prisma.GroupOrderWhereInput = {
+      status: 'OPEN',
+      expiresAt: { gt: now },
+    };
 
     if (cursor) {
       const cursorOrder = await prisma.groupOrder.findUnique({
         where: { id: cursor },
       });
-      if (!cursorOrder || cursorOrder.status !== 'OPEN') {
+      if (
+        !cursorOrder ||
+        cursorOrder.status !== 'OPEN' ||
+        new Date(cursorOrder.expiresAt) <= now
+      ) {
         problemDetail(
           res,
           req,

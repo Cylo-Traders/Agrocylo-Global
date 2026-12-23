@@ -106,7 +106,10 @@ describe('GET /group-orders (#1257)', () => {
     expect(res.body.nextCursor).toBeUndefined();
     expect(mockFindMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { status: 'OPEN' },
+        where: {
+          status: 'OPEN',
+          expiresAt: { gt: expect.any(Date) },
+        },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         take: 101,
       }),

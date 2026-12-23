@@ -20,6 +20,10 @@ vi.mock('../db/client.js', () => ({
     message: {
       findUnique: vi.fn(),
       create: vi.fn(),
+      findMany: vi.fn(),
+    },
+    conversationReadState: {
+      upsert: vi.fn(),
     },
     blockedUser: {
       findUnique: vi.fn(),
@@ -303,6 +307,94 @@ describe('Message content length boundary', () => {
 
     it('rejects empty content', () => {
       expect(EditMessageSchema.safeParse({ content: '' }).success).toBe(false);
+    });
+  });
+
+  describe('conversation pagination and read state', () => {
+    beforeEach(() => {
+      vi.clearAllMocks();
+      (verifySession as any).mockResolvedValue({
+        walletAddress: mockWalletA,
+        sessionToken: mockToken,
+      });
+    });
+
+    it('rejects an unknown message-history cursor', async () => {
+      (prisma.conversation.findUnique as any).mockResolvedValue({
+        id: mockConversationId,
+        investorAddress: mockWalletA,
+        farmerAddress: mockWalletB,
+      });
+      (prisma.message.findUnique as any).mockResolvedValue(null);
+
+      const response = await request(app)
+        .get(
+          `/api/v1/conversations/${mockConversationId}/messages?cursor=${mockMessageId}`,
+        )
+        .set('Authorization', `Bearer ${mockToken}`);
+
+      expect(response.status).toBe(400);
+      expect(response.body.title).toBe('Invalid Cursor');
+    });
+
+    it('uses deterministic timestamp-and-id keyset pagination', async () => {
+      const cursorTime = new Date('2026-01-01T00:00:00.000Z');
+      (prisma.conversation.findUnique as any).mockResolvedValue({
+        id: mockConversationId,
+        investorAddress: mockWalletA,
+        farmerAddress: mockWalletB,
+      });
+      (prisma.message.findUnique as any).mockResolvedValue({
+        id: mockMessageId,
+        conversationId: mockConversationId,
+        createdAt: cursorTime,
+      });
+      (prisma.message.findMany as any).mockResolvedValue([]);
+
+      await request(app)
+        .get(
+          `/api/v1/conversations/${mockConversationId}/messages?cursor=${mockMessageId}`,
+        )
+        .set('Authorization', `Bearer ${mockToken}`);
+
+      expect(prisma.message.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          where: expect.objectContaining({
+            AND: [
+              {
+                OR: [
+                  { createdAt: { lt: cursorTime } },
+                  { createdAt: cursorTime, id: { lt: mockMessageId } },
+                ],
+              },
+            ],
+          }),
+        }),
+      );
+    });
+
+    it('persists read state without updating the conversation timestamp', async () => {
+      (prisma.conversation.findUnique as any).mockResolvedValue({
+        id: mockConversationId,
+        investorAddress: mockWalletA,
+        farmerAddress: mockWalletB,
+      });
+      (prisma.conversationReadState.upsert as any).mockResolvedValue({
+        id: 'read-state',
+        conversationId: mockConversationId,
+        participantAddress: mockWalletA.toLowerCase(),
+        lastReadMessageId: null,
+        lastReadAt: '2026-01-01T00:00:00.000Z',
+      });
+
+      const response = await request(app)
+        .post(`/api/v1/conversations/${mockConversationId}/read`)
+        .set('Authorization', `Bearer ${mockToken}`)
+        .send({});
+
+      expect(response.status).toBe(200);
+      expect(prisma.conversation.update).not.toHaveBeenCalled();
     });
   });
 });

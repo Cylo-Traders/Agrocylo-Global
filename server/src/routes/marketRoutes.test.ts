@@ -100,7 +100,7 @@ describe('/market/* (#1134)', () => {
       })
     );
     expect(demandRes.body.intents[0].location.coordinates).toEqual([6.5, 3.4]);
-    expect(demandRes.body.intents[1].location.coordinates).toEqual([0, 0]);
+    expect(demandRes.body.intents[1].location.coordinates).toBeNull();
     expect(demandRes.body.heatMap).toEqual([{ coordinates: [6.5, 3.4], intensity: 1, label: 'Lagos' }]);
   });
 
