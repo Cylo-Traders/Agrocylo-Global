@@ -39,7 +39,21 @@ export function useMessaging(conversationId?: string) {
   const isLoadingRef = useRef(false);
   const activeConversationIdRef = useRef<string | undefined>(conversationId);
   const requestIdRef = useRef(0);
+  const conversationsRequestIdRef = useRef(0);
+  const sessionGenerationRef = useRef(0);
   const conversationsRef = useRef<Conversation[]>([]);
+  const sessionKey = authenticated && currentUserId ? currentUserId : '';
+  const prevSessionKeyRef = useRef<string>(sessionKey);
+
+  // Advance session generation synchronously during render when the wallet
+  // identity or auth state changes so any in-flight request started for the
+  // previous session is immediately invalidated before effects run (#1655).
+  if (prevSessionKeyRef.current !== sessionKey) {
+    prevSessionKeyRef.current = sessionKey;
+    sessionGenerationRef.current += 1;
+    conversationsRequestIdRef.current += 1;
+    requestIdRef.current += 1;
+  }
 
   // Keep active id in sync without causing re-renders
   useEffect(() => {
@@ -65,13 +79,40 @@ export function useMessaging(conversationId?: string) {
   // Mark the conversation read for the authenticated participant, and clear its
   // inbox badge once the server has recorded the new read position.
   const markConversationRead = useCallback((targetConversationId: string) => {
+    const sessionGen = sessionGenerationRef.current;
     void markAsRead(targetConversationId)
-      .then(() => clearUnread(targetConversationId))
+      .then(() => {
+        if (sessionGen !== sessionGenerationRef.current) return;
+        clearUnread(targetConversationId);
+      })
       .catch(() => {});
   }, [clearUnread]);
 
+  // Clear wallet-scoped inbox and thread state whenever the active wallet
+  // identity changes or the session disconnects (#1655).
+  useEffect(() => {
+    conversationsRef.current = [];
+    setConversations([]);
+    setConversationsError(null);
+    setMessages([]);
+    cursorRef.current = undefined;
+    setHasMore(false);
+    setTypingUsers(new Set());
+    setMessagesError(null);
+    isLoadingRef.current = false;
+    setIsLoading(false);
+    setIsLoadingConversations(false);
+    if (typingTimerRef.current) {
+      clearTimeout(typingTimerRef.current);
+      typingTimerRef.current = undefined;
+    }
+  }, [sessionKey]);
+
   const loadConversations = useCallback(async () => {
+    const sessionGen = sessionGenerationRef.current;
+    const reqId = ++conversationsRequestIdRef.current;
     if (!authenticated || !address) {
+      conversationsRef.current = [];
       setConversations([]);
       setConversationsError(null);
       setIsLoadingConversations(false);
@@ -81,15 +122,23 @@ export function useMessaging(conversationId?: string) {
     setConversationsError(null);
     try {
       const data = await fetchConversations();
+      if (sessionGen !== sessionGenerationRef.current || reqId !== conversationsRequestIdRef.current) {
+        return;
+      }
       // The open thread is being read right now, so it never shows a badge.
       const activeId = activeConversationIdRef.current;
       setConversations(
         activeId ? data.map(c => (c.id === activeId ? { ...c, unreadCount: 0 } : c)) : data,
       );
     } catch (err) {
+      if (sessionGen !== sessionGenerationRef.current || reqId !== conversationsRequestIdRef.current) {
+        return;
+      }
       setConversationsError(err instanceof Error ? err.message : 'Failed to load conversations');
     } finally {
-      setIsLoadingConversations(false);
+      if (sessionGen === sessionGenerationRef.current && reqId === conversationsRequestIdRef.current) {
+        setIsLoadingConversations(false);
+      }
     }
   }, [address, authenticated]);
 
@@ -152,7 +201,9 @@ export function useMessaging(conversationId?: string) {
   }, [address, authenticated, currentUserId, loadConversations]);
 
   const loadMessages = useCallback(async (targetConversationId: string, cursor?: string) => {
+    if (!authenticated || !address) return;
     const requestedConversationId = targetConversationId;
+    const sessionGen = sessionGenerationRef.current;
     const requestId = ++requestIdRef.current;
     isLoadingRef.current = true;
     setIsLoading(true);
@@ -162,6 +213,7 @@ export function useMessaging(conversationId?: string) {
         requestedConversationId,
         cursor,
       );
+      if (sessionGen !== sessionGenerationRef.current) return;
       if (activeConversationIdRef.current !== requestedConversationId) return;
       if (requestId !== requestIdRef.current) return;
 
@@ -178,16 +230,24 @@ export function useMessaging(conversationId?: string) {
       cursorRef.current = nextCursor;
       setHasMore(!!nextCursor);
     } catch (err) {
-      if (activeConversationIdRef.current === requestedConversationId && requestId === requestIdRef.current) {
+      if (
+        sessionGen === sessionGenerationRef.current &&
+        activeConversationIdRef.current === requestedConversationId &&
+        requestId === requestIdRef.current
+      ) {
         setMessagesError(err instanceof Error ? err.message : 'Failed to load messages');
       }
     } finally {
-      if (requestId === requestIdRef.current && activeConversationIdRef.current === requestedConversationId) {
+      if (
+        sessionGen === sessionGenerationRef.current &&
+        requestId === requestIdRef.current &&
+        activeConversationIdRef.current === requestedConversationId
+      ) {
         isLoadingRef.current = false;
         setIsLoading(false);
       }
     }
-  }, []);
+  }, [address, authenticated]);
 
   // Resynchronize conversations and the open thread after the socket recovers
   // from a dropped connection so messages missed while offline are fetched.
