@@ -13,6 +13,32 @@ import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { normalizeParticipantId, type Message, type User } from '../types/messaging';
+import type { MessageSearchResult } from '../services/messagingService';
+
+function normalizeSearchResponse(
+  response: MessageSearchResult | Message[],
+): MessageSearchResult {
+  if (Array.isArray(response)) {
+    return { messages: response };
+  }
+  return {
+    messages: response.messages,
+    nextCursor: response.nextCursor,
+    totalCount: response.totalCount,
+  };
+}
+
+function mergeUniqueMessages(existing: Message[], incoming: Message[]): Message[] {
+  const seen = new Set(existing.map((m) => m.id));
+  const next = [...existing];
+  for (const msg of incoming) {
+    if (!seen.has(msg.id)) {
+      seen.add(msg.id);
+      next.push(msg);
+    }
+  }
+  return next;
+}
 
 interface ChatWindowProps {
   messages: Message[];
@@ -32,7 +58,7 @@ interface ChatWindowProps {
   onBack?: () => void;
   onBlock?: () => void;
   onReport?: (messageId: string, reason: string) => Promise<void> | void;
-  onSearch?: (query: string) => Promise<Message[]>;
+  onSearch?: (query: string, cursor?: string) => Promise<MessageSearchResult | Message[]>;
 }
 
 const EMOJI_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🎉'];
@@ -62,8 +88,12 @@ export default function ChatWindow({
   const [editContent, setEditContent] = useState('');
   const [showEmojiPicker, setShowEmojiPicker] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [activeSearchQuery, setActiveSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<Message[]>([]);
+  const [searchNextCursor, setSearchNextCursor] = useState<string | undefined>(undefined);
+  const [searchTotalCount, setSearchTotalCount] = useState<number | undefined>(undefined);
   const [isSearching, setIsSearching] = useState(false);
+  const [isLoadingMoreSearch, setIsLoadingMoreSearch] = useState(false);
   const [searchSubmitted, setSearchSubmitted] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [selectedSearchMessage, setSelectedSearchMessage] = useState<Message | null>(null);
@@ -151,16 +181,25 @@ export default function ChatWindow({
   };
 
   const handleSearch = async () => {
-    if (!searchQuery.trim() || !onSearch) return;
+    const trimmed = searchQuery.trim();
+    if (!trimmed || !onSearch) return;
     
     const requestId = ++searchRequestRef.current;
+    setActiveSearchQuery(trimmed);
     setIsSearching(true);
+    setIsLoadingMoreSearch(false);
     setSearchSubmitted(true);
     setSearchError(null);
     setSearchResults([]);
+    setSearchNextCursor(undefined);
+    setSearchTotalCount(undefined);
     try {
-      const results = await onSearch(searchQuery);
-      if (requestId === searchRequestRef.current) setSearchResults(results);
+      const response = normalizeSearchResponse(await onSearch(trimmed));
+      if (requestId === searchRequestRef.current) {
+        setSearchResults(mergeUniqueMessages([], response.messages));
+        setSearchNextCursor(response.nextCursor);
+        setSearchTotalCount(response.totalCount);
+      }
     } catch (err) {
       if (requestId === searchRequestRef.current) {
         setSearchError(err instanceof Error ? err.message : 'Search failed');
@@ -170,11 +209,43 @@ export default function ChatWindow({
     }
   };
 
+  const handleLoadMoreSearch = async () => {
+    if (!onSearch || !activeSearchQuery || !searchNextCursor || isSearching || isLoadingMoreSearch) {
+      return;
+    }
+
+    const requestId = ++searchRequestRef.current;
+    setIsLoadingMoreSearch(true);
+    setSearchError(null);
+    try {
+      const response = normalizeSearchResponse(
+        await onSearch(activeSearchQuery, searchNextCursor),
+      );
+      if (requestId === searchRequestRef.current) {
+        setSearchResults((prev) => mergeUniqueMessages(prev, response.messages));
+        setSearchNextCursor(response.nextCursor);
+        if (typeof response.totalCount === 'number') {
+          setSearchTotalCount(response.totalCount);
+        }
+      }
+    } catch (err) {
+      if (requestId === searchRequestRef.current) {
+        setSearchError(err instanceof Error ? err.message : 'Search failed');
+      }
+    } finally {
+      if (requestId === searchRequestRef.current) setIsLoadingMoreSearch(false);
+    }
+  };
+
   const clearSearch = () => {
     searchRequestRef.current++;
     setIsSearching(false);
+    setIsLoadingMoreSearch(false);
     setSearchQuery('');
+    setActiveSearchQuery('');
     setSearchResults([]);
+    setSearchNextCursor(undefined);
+    setSearchTotalCount(undefined);
     setSearchSubmitted(false);
     setSearchError(null);
     setSelectedSearchMessage(null);
@@ -184,10 +255,14 @@ export default function ChatWindow({
   const openSearchResult = (message: Message) => {
     searchRequestRef.current++;
     setIsSearching(false);
+    setIsLoadingMoreSearch(false);
     setSelectedSearchMessage(message);
     setHighlightedMessageId(message.id);
     setSearchQuery('');
+    setActiveSearchQuery('');
     setSearchResults([]);
+    setSearchNextCursor(undefined);
+    setSearchTotalCount(undefined);
     setSearchSubmitted(false);
     setSearchError(null);
   };
@@ -282,8 +357,12 @@ export default function ChatWindow({
               onChange={(e) => {
                 searchRequestRef.current++;
                 setIsSearching(false);
+                setIsLoadingMoreSearch(false);
                 setSearchQuery(e.target.value);
+                setActiveSearchQuery('');
                 setSearchResults([]);
+                setSearchNextCursor(undefined);
+                setSearchTotalCount(undefined);
                 setSearchSubmitted(false);
                 setSearchError(null);
                 setSelectedSearchMessage(null);
@@ -322,7 +401,10 @@ export default function ChatWindow({
             <span className="text-sm text-yellow-800">
               {isSearching ? 'Searching messages…'
                 : searchError ? `Search failed: ${searchError}`
-                  : searchResults.length ? `${searchResults.length} results found`
+                  : searchResults.length
+                    ? typeof searchTotalCount === 'number' && searchTotalCount > searchResults.length
+                      ? `Showing ${searchResults.length} of ${searchTotalCount} results`
+                      : `${searchResults.length} results found`
                     : 'No messages found'}
             </span>
             <button onClick={clearSearch} className="text-sm text-yellow-700 hover:text-yellow-900">
@@ -330,22 +412,36 @@ export default function ChatWindow({
             </button>
           </div>
           {searchResults.length > 0 && (
-            <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto">
-              {searchResults.map((result) => (
-                <li key={result.id}>
+            <>
+              <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto">
+                {searchResults.map((result) => (
+                  <li key={result.id}>
+                    <button
+                      type="button"
+                      onClick={() => openSearchResult(result)}
+                      className="w-full rounded px-2 py-1 text-left text-sm hover:bg-yellow-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-yellow-700"
+                    >
+                      <span className="block truncate">{result.content}</span>
+                      <time className="text-xs text-yellow-800" dateTime={new Date(result.createdAt).toISOString()}>
+                        {new Date(result.createdAt).toLocaleString()}
+                      </time>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              {searchNextCursor && (
+                <div className="mt-2 flex justify-center">
                   <button
                     type="button"
-                    onClick={() => openSearchResult(result)}
-                    className="w-full rounded px-2 py-1 text-left text-sm hover:bg-yellow-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-yellow-700"
+                    disabled={isLoadingMoreSearch}
+                    onClick={() => void handleLoadMoreSearch()}
+                    className="rounded border border-yellow-300 bg-white px-3 py-1 text-xs font-medium text-yellow-900 hover:bg-yellow-100 disabled:opacity-50"
                   >
-                    <span className="block truncate">{result.content}</span>
-                    <time className="text-xs text-yellow-800" dateTime={new Date(result.createdAt).toISOString()}>
-                      {new Date(result.createdAt).toLocaleString()}
-                    </time>
+                    {isLoadingMoreSearch ? 'Loading more results…' : 'Load more results'}
                   </button>
-                </li>
-              ))}
-            </ul>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}

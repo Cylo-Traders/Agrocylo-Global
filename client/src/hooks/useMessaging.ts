@@ -338,9 +338,11 @@ export function useMessaging(conversationId?: string) {
 
   // Search 
 
-  const handleSearch = useCallback(async (query: string) => {
-    if (!conversationId || !query.trim()) return [];
-    return await searchMessages(conversationId, query);
+  const handleSearch = useCallback(async (query: string, cursor?: string) => {
+    if (!conversationId || !query.trim()) {
+      return { messages: [], nextCursor: undefined, totalCount: 0 };
+    }
+    return await searchMessages(conversationId, query, cursor);
   }, [conversationId]);
 
   // Typing Indicator 

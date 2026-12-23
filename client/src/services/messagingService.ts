@@ -325,14 +325,31 @@ export async function markAsRead(conversationId: string): Promise<void> {
   await apiRequest(`${CONVERSATIONS_API}/${conversationId}/read`, { method: 'POST' });
 }
 
+export interface MessageSearchResult {
+  messages: Message[];
+  nextCursor?: string;
+  totalCount?: number;
+}
+
 export async function searchMessages(
   conversationId: string,
-  query: string
-): Promise<Message[]> {
-  const messages = await apiRequest<ApiMessage[]>(
-    `${CONVERSATIONS_API}/${conversationId}/messages/search?q=${encodeURIComponent(query)}`,
-  );
-  return messages.map(mapMessage);
+  query: string,
+  cursor?: string,
+  limit?: number,
+): Promise<MessageSearchResult> {
+  const params = new URLSearchParams({ q: query });
+  if (cursor) params.set('cursor', cursor);
+  if (limit !== undefined) params.set('limit', String(limit));
+  const response = await apiRequest<{
+    messages: ApiMessage[];
+    nextCursor?: string;
+    totalCount?: number;
+  }>(`${CONVERSATIONS_API}/${conversationId}/messages/search?${params.toString()}`);
+  return {
+    messages: response.messages.map(mapMessage),
+    ...(response.nextCursor ? { nextCursor: response.nextCursor } : {}),
+    ...(typeof response.totalCount === 'number' ? { totalCount: response.totalCount } : {}),
+  };
 }
 
 // Admin Actions 
