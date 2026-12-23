@@ -36,6 +36,8 @@ const MessagePaginationSchema = z.object({
 
 const MessageSearchSchema = z.object({
   q: z.string().trim().min(1).max(200),
+  cursor: z.string().optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
 });
 
 // Must mirror the Prisma `@db.VarChar(4000)` column on Message.content and
@@ -96,6 +98,10 @@ const ConversationResponseSchema = z.object({
 const MessageListResponseSchema = z.object({
   messages: z.array(MessageResponseSchema),
   nextCursor: z.string().optional(),
+});
+
+const MessageSearchResponseSchema = MessageListResponseSchema.extend({
+  totalCount: z.number().int().nonnegative(),
 });
 
 const ConversationListResponseSchema = z.array(
@@ -558,24 +564,24 @@ router.get(
   requireWallet,
   validateParams(ConversationIdParamSchema),
   validateQuery(MessageSearchSchema),
-  validateResponse(MessageListResponseSchema),
+  validateResponse(MessageSearchResponseSchema),
   asyncHandler(async (req: WalletRequest, res: Response) => {
     const { id } = req.params;
-    const { q } = req.query as unknown as z.infer<typeof MessageSearchSchema>;
-    const { cursor, limit = 20 } = req.query as unknown as {
-      cursor?: string;
-      limit?: number;
-    };
+    const { q, cursor, limit } = req.query as unknown as z.infer<typeof MessageSearchSchema>;
     const participantCheck = await checkParticipant(id, req.walletAddress!);
     if (!participantCheck) {
       problemDetail(res, req, 403, 'Forbidden', 'You do not have access to this conversation');
       return;
     }
 
-    const orderBy = { createdAt: 'asc' as const };
+    const orderBy = [{ createdAt: 'asc' as const }, { id: 'asc' as const }];
+    const baseWhere: Prisma.MessageWhereInput = {
+      conversationId: id,
+      deletedAt: null,
+      content: { contains: q, mode: 'insensitive' },
+    };
+    const searchWhere: Prisma.MessageWhereInput = { ...baseWhere };
 
-    let skip = 0;
-    let cursorWhere: Prisma.MessageWhereInput | undefined;
     if (cursor) {
       const cursorMessage = await prisma.message.findUnique({
         where: { id: cursor },
@@ -590,52 +596,47 @@ router.get(
         );
         return;
       }
-      if (cursorMessage) {
-        skip = 1;
-        cursorWhere = {
-          createdAt: {
-            lt: cursorMessage.createdAt,
-          },
-        };
+      if (!cursorMessage) {
+        problemDetail(
+          res,
+          req,
+          400,
+          'Invalid Cursor',
+          'The pagination cursor is unknown',
+        );
+        return;
       }
+      searchWhere.AND = [
+        {
+          OR: [
+            { createdAt: { gt: cursorMessage.createdAt } },
+            {
+              createdAt: cursorMessage.createdAt,
+              id: { gt: cursorMessage.id },
+            },
+          ],
+        },
+      ];
     }
 
     const [messages, totalCount] = await prisma.$transaction([
       prisma.message.findMany({
-        where: {
-          ...(cursorWhere
-            ? {
-                OR: [
-                  { content: { contains: q, mode: 'insensitive' } },
-                  { createdAt: { lt: cursorMessage.createdAt } },
-                ],
-              }
-            : {
-                content: { contains: q, mode: 'insensitive' },
-              }),
-          conversationId: id,
-          deletedAt: null,
-        },
+        where: searchWhere,
         orderBy,
-        skip,
         take: limit + 1,
       }),
       prisma.message.count({
-        where: {
-          conversationId: id,
-          deletedAt: null,
-          content: { contains: q, mode: 'insensitive' },
-        },
+        where: baseWhere,
       }),
     ]);
 
     let nextCursor: string | undefined;
     if (messages.length > limit) {
-      nextCursor = messages[limit].id;
+      nextCursor = messages[limit - 1]?.id;
       messages.pop();
     }
 
-    jsonValidated(res, MessageListResponseSchema, 200, {
+    jsonValidated(res, MessageSearchResponseSchema, 200, {
       messages,
       nextCursor,
       totalCount,

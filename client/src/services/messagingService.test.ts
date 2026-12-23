@@ -9,6 +9,7 @@ import {
   fetchMessages,
   messagingSocket,
   reportMessage,
+  searchMessages,
   sendMessage,
 } from './messagingService';
 
@@ -209,5 +210,60 @@ describe('messaging API contract', () => {
     await expect(
       reportMessage('conversation-id', 'message-id', 'Abusive content'),
     ).rejects.toBe(failure);
+  });
+
+  it('maps the paginated message-search envelope and forwards cursor/limit (#1653 #1654)', async () => {
+    apiRequest.mockResolvedValueOnce({
+      messages: [
+        {
+          id: 'm-1',
+          conversationId: 'conversation-id',
+          senderAddress: 'GFarmer',
+          content: 'Harvest update',
+          createdAt: '2026-01-02T00:00:00.000Z',
+        },
+      ],
+      nextCursor: 'm-1',
+      totalCount: 3,
+    });
+
+    const page1 = await searchMessages('conversation-id', 'harvest');
+
+    expect(apiRequest).toHaveBeenCalledWith(
+      '/api/v1/conversations/conversation-id/messages/search?q=harvest',
+    );
+    expect(page1).toEqual({
+      messages: [
+        expect.objectContaining({
+          id: 'm-1',
+          senderId: 'GFarmer',
+          content: 'Harvest update',
+        }),
+      ],
+      nextCursor: 'm-1',
+      totalCount: 3,
+    });
+
+    apiRequest.mockResolvedValueOnce({
+      messages: [
+        {
+          id: 'm-2',
+          conversationId: 'conversation-id',
+          senderAddress: 'GInvestor',
+          content: 'Harvest confirmed',
+          createdAt: '2026-01-03T00:00:00.000Z',
+        },
+      ],
+      totalCount: 3,
+    });
+
+    const page2 = await searchMessages('conversation-id', 'harvest', 'm-1', 10);
+
+    expect(apiRequest).toHaveBeenLastCalledWith(
+      '/api/v1/conversations/conversation-id/messages/search?q=harvest&cursor=m-1&limit=10',
+    );
+    expect(page2.messages).toHaveLength(1);
+    expect(page2.nextCursor).toBeUndefined();
+    expect(page2.totalCount).toBe(3);
   });
 });

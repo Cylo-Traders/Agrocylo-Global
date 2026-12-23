@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from '../../node_modules/react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Message } from '../types/messaging';
+import type { MessageSearchResult } from '../services/messagingService';
 import ChatWindow from './ChatWindow';
 
 const message: Message = {
@@ -20,7 +21,7 @@ const message: Message = {
 const roots: Root[] = [];
 
 function renderChat(
-  onSearch: (query: string) => Promise<Message[]>,
+  onSearch: (query: string, cursor?: string) => Promise<MessageSearchResult | Message[]>,
   messages: Message[] = [],
   onReport?: (messageId: string, reason: string) => Promise<void> | void,
   onBack?: () => void,
@@ -101,6 +102,56 @@ describe('ChatWindow message search', () => {
       fireEvent.keyDown(search, { key: 'Enter' });
     });
     expect(await screen.findByText('Search failed: Search unavailable')).not.toBeNull();
+  });
+
+  it('pages through paginated search envelopes, deduplicates IDs, and hides load more on final page (#1653 #1654)', async () => {
+    const match2: Message = {
+      ...message,
+      id: 'match-2',
+      content: 'Second harvest match',
+      createdAt: new Date('2026-01-03T03:04:00.000Z'),
+    };
+    const match3: Message = {
+      ...message,
+      id: 'match-3',
+      content: 'Third harvest match',
+      createdAt: new Date('2026-01-04T03:04:00.000Z'),
+    };
+
+    const onSearch = vi
+      .fn()
+      .mockResolvedValueOnce({
+        messages: [message, match2],
+        nextCursor: 'match-2',
+        totalCount: 3,
+      })
+      .mockResolvedValueOnce({
+        // Includes duplicate match-2 alongside new match-3; final page omits nextCursor
+        messages: [match2, match3],
+        nextCursor: undefined,
+        totalCount: 3,
+      });
+
+    renderChat(onSearch);
+    const search = screen.getByPlaceholderText('Search messages...');
+    await act(async () => {
+      fireEvent.change(search, { target: { value: 'harvest' } });
+      fireEvent.keyDown(search, { key: 'Enter' });
+    });
+
+    expect(await screen.findByText('Showing 2 of 3 results')).not.toBeNull();
+    expect(onSearch).toHaveBeenCalledWith('harvest');
+
+    const loadMoreBtn = screen.getByRole('button', { name: 'Load more results' });
+    await act(async () => {
+      fireEvent.click(loadMoreBtn);
+    });
+
+    expect(onSearch).toHaveBeenLastCalledWith('harvest', 'match-2');
+    expect(await screen.findByRole('button', { name: /Third harvest match/ })).not.toBeNull();
+    expect(screen.getAllByRole('button', { name: /Second harvest match/ })).toHaveLength(1);
+    expect(screen.getByText('3 results found')).not.toBeNull();
+    expect(screen.queryByRole('button', { name: 'Load more results' })).toBeNull();
   });
 });
 
