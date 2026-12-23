@@ -18,7 +18,21 @@ import { useFavorites } from "@/hooks/useFavorites";
 import { useWallet } from "@/hooks/useWallet";
 import { isDemoMode } from "@/lib/testMode";
 import { isApiRequestError } from "@/lib/apiHelper";
-import type { ProductCategory } from "@/types/product";
+import type { Product, ProductCategory } from "@/types/product";
+
+const PAGE_SIZE = 24;
+
+function mergeUniqueProducts(existing: Product[], incoming: Product[]): Product[] {
+  const seen = new Set(existing.map((item) => item.id));
+  const merged = [...existing];
+  for (const item of incoming) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
 
 const CATEGORIES: Array<ProductCategory | "All"> = [
   "All",
@@ -51,11 +65,33 @@ export default function MarketPage() {
   const [minPrice, setMinPrice] = useState("");
   const [maxPrice, setMaxPrice] = useState("");
   const [showFavoritesOnly, setShowFavoritesOnly] = useState(false);
+  const [page, setPage] = useState(1);
+  const [accumulatedProducts, setAccumulatedProducts] = useState<Product[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+
+  const filterKey = useMemo(
+    () =>
+      JSON.stringify({
+        category,
+        search: search.trim(),
+        sortKey,
+        minPrice: minPrice.trim(),
+        maxPrice: maxPrice.trim(),
+      }),
+    [category, maxPrice, minPrice, search, sortKey],
+  );
+
+  // Reset pagination and accumulated feed whenever filter/sort/search changes (#1657).
+  useEffect(() => {
+    setPage(1);
+    setAccumulatedProducts([]);
+    setHasMore(false);
+  }, [filterKey]);
 
   const queryParams = useMemo(
     () => ({
-      page: 1,
-      pageSize: 24,
+      page,
+      pageSize: PAGE_SIZE,
       search: search.trim() || undefined,
       category: category === "All" ? undefined : category,
       priceMin: minPrice.trim() ? Number(minPrice) : undefined,
@@ -63,12 +99,54 @@ export default function MarketPage() {
       sort: sortKey,
       includeUnavailable: false,
     }),
-    [category, maxPrice, minPrice, search, sortKey],
+    [category, maxPrice, minPrice, page, search, sortKey],
   );
 
   const { data, isLoading, error, refetch, isFetching } = useProducts(queryParams);
-  let products = data?.items ?? [];
+
+  useEffect(() => {
+    if (!data?.items) return;
+    if (page === 1) {
+      const deduped = mergeUniqueProducts([], data.items);
+      setAccumulatedProducts((prev) => {
+        if (
+          prev.length === deduped.length &&
+          prev.every((item, idx) => item.id === deduped[idx]?.id)
+        ) {
+          return prev;
+        }
+        return deduped;
+      });
+      const total = data.total;
+      setHasMore(
+        typeof total === "number"
+          ? deduped.length < total && data.items.length > 0
+          : data.items.length >= PAGE_SIZE,
+      );
+      return;
+    }
+
+    setAccumulatedProducts((prev) => {
+      const merged = mergeUniqueProducts(prev, data.items);
+      const total = data.total;
+      setHasMore(
+        typeof total === "number"
+          ? merged.length < total && data.items.length > 0
+          : data.items.length >= PAGE_SIZE,
+      );
+      if (merged.length === prev.length) {
+        return prev;
+      }
+      return merged;
+    });
+  }, [data, page]);
+
+  const baseProducts = accumulatedProducts.length > 0 ? accumulatedProducts : (data?.items ?? []);
+  let products = baseProducts;
   const errorMessage = error instanceof Error ? error.message : error ? String(error) : null;
+  const isInitialError = Boolean(errorMessage) && page === 1 && accumulatedProducts.length === 0;
+  const isLoadMoreError = Boolean(errorMessage) && !isInitialError;
+  const isLoadingMore = isFetching && page > 1;
 
   if (showFavoritesOnly) {
     products = products.filter((p) => favoriteIds.includes(p.id));
@@ -216,7 +294,7 @@ export default function MarketPage() {
       </Wrapper>
 
       <Wrapper className="my-12 md:my-16">
-        {errorMessage ? (
+        {isInitialError ? (
           <div className="bg-card flex flex-col items-center gap-4 rounded-2xl border p-10 text-center">
             <div className="bg-muted text-muted-foreground flex size-12 items-center justify-center rounded-2xl">
               <WifiOff className="size-5" />
@@ -377,6 +455,36 @@ export default function MarketPage() {
                 );
               })}
             </div>
+
+            {isLoadMoreError && (
+              <div
+                role="alert"
+                className="bg-destructive/10 text-destructive border-destructive/30 flex flex-col items-center justify-between gap-3 rounded-2xl border p-4 sm:flex-row"
+              >
+                <p className="text-sm">
+                  {isNetworkError(error)
+                    ? "Couldn't load more products right now. Check your connection and try again."
+                    : `Couldn't load more products: ${errorMessage}`}
+                </p>
+                <Button variant="outline" size="sm" onClick={() => void refetch()} disabled={isFetching}>
+                  <RefreshCw className={isFetching ? "size-4 animate-spin" : "size-4"} />
+                  Retry
+                </Button>
+              </div>
+            )}
+
+            {hasMore && !isLoadMoreError && (
+              <div className="flex justify-center pt-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setPage((current) => current + 1)}
+                  disabled={isFetching}
+                >
+                  {isLoadingMore ? "Loading more..." : "Load more products"}
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </Wrapper>
