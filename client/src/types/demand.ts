@@ -10,7 +10,7 @@ export interface BuyerIntent {
   unit: ProductUnit;
   location: {
     region: string;
-    coordinates: [number, number]; // [lat, lng]
+    coordinates: [number, number] | null; // [lat, lng], or null when unavailable/private
   };
   created_at: string;
   /** Desired delivery timeline, e.g. "Within 2 weeks" */

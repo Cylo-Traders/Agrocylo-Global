@@ -470,9 +470,8 @@ router.get(
       deletedAt: null,
     };
 
-    const orderBy = { createdAt: 'desc' as const };
+    const orderBy = [{ createdAt: 'desc' as const }, { id: 'desc' as const }];
 
-    let skip = 0;
     if (cursor) {
       const cursorMessage = await prisma.message.findUnique({
         where: { id: cursor },
@@ -497,24 +496,38 @@ router.get(
         );
         return;
       }
-      if (cursorMessage) {
-        skip = 1;
-        where.createdAt = {
-          lt: cursorMessage.createdAt,
-        };
+      if (!cursorMessage) {
+        problemDetail(
+          res,
+          req,
+          400,
+          'Invalid Cursor',
+          'The pagination cursor is unknown',
+        );
+        return;
       }
+      where.AND = [
+        {
+          OR: [
+            { createdAt: { lt: cursorMessage.createdAt } },
+            {
+              createdAt: cursorMessage.createdAt,
+              id: { lt: cursorMessage.id },
+            },
+          ],
+        },
+      ];
     }
 
     const messages = await prisma.message.findMany({
       where,
       orderBy,
-      skip,
       take: limit + 1,
     });
 
     let nextCursor: string | undefined;
     if (messages.length > limit) {
-      nextCursor = messages[limit].id;
+      nextCursor = messages[limit - 1]?.id;
       messages.pop();
     }
 
@@ -888,30 +901,24 @@ router.post(
     }
 
     const participantAddress = walletAddress.toLowerCase();
-    const [, readState] = await prisma.$transaction([
-      prisma.conversation.update({
-        where: { id },
-        data: { updatedAt: new Date() },
-      }),
-      prisma.conversationReadState.upsert({
-        where: {
-          conversationId_participantAddress: {
-            conversationId: id,
-            participantAddress,
-          },
-        },
-        update: {
-          lastReadMessageId: messageId ?? undefined,
-          lastReadAt: new Date(),
-        },
-        create: {
+    const readState = await prisma.conversationReadState.upsert({
+      where: {
+        conversationId_participantAddress: {
           conversationId: id,
           participantAddress,
-          lastReadMessageId: messageId,
-          lastReadAt: new Date(),
         },
-      }),
-    ]);
+      },
+      update: {
+        lastReadMessageId: messageId ?? undefined,
+        lastReadAt: new Date(),
+      },
+      create: {
+        conversationId: id,
+        participantAddress,
+        lastReadMessageId: messageId,
+        lastReadAt: new Date(),
+      },
+    });
 
     jsonValidated(res, ReadStateResponseSchema, 200, readState);
   }),

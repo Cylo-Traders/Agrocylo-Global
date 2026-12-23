@@ -160,7 +160,7 @@ async function formatBuyerIntents(rows: DemandRow[], categories: Map<string, str
     unit: normalizeDemandUnit(r.unit),
     location: {
       region: r.region ?? 'Unknown',
-      coordinates: coords.get(r.buyerWallet.toLowerCase()) ?? ([0, 0] as [number, number]),
+      coordinates: coords.get(r.buyerWallet.toLowerCase()) ?? null,
     },
     created_at: r.createdAt.toISOString(),
     ...(r.neededBy ? { timeline: `By ${r.neededBy.toISOString().slice(0, 10)}` } : {}),
