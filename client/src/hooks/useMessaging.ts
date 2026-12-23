@@ -151,7 +151,7 @@ export function useMessaging(conversationId?: string) {
     });
   }, [address, authenticated, currentUserId, loadConversations]);
 
-  const loadMessages = useCallback(async (targetConversationId: string, cursor?: string) => {
+  const loadMessages = useCallback(async (targetConversationId: string, cursor?: string): Promise<boolean> => {
     const requestedConversationId = targetConversationId;
     const requestId = ++requestIdRef.current;
     isLoadingRef.current = true;
@@ -162,25 +162,27 @@ export function useMessaging(conversationId?: string) {
         requestedConversationId,
         cursor,
       );
-      if (activeConversationIdRef.current !== requestedConversationId) return;
-      if (requestId !== requestIdRef.current) return;
+      if (activeConversationIdRef.current !== requestedConversationId) return false;
+      if (requestId !== requestIdRef.current) return false;
 
       setMessages(prev => {
+        if (!cursor || prev.length === 0) {
+          if (prev.length === 0) return newMessages;
+          const fetchedIds = new Set(newMessages.map(m => m.id));
+          return [...prev.filter(m => !fetchedIds.has(m.id)), ...newMessages];
+        }
         const existingIds = new Set(prev.map(m => m.id));
         const unique = newMessages.filter(m => !existingIds.has(m.id));
-        if (!cursor || prev.length === 0) {
-          if (prev.length === 0) return unique;
-          const fetchedIds = new Set(newMessages.map(m => m.id));
-          return [...unique, ...prev.filter(m => !fetchedIds.has(m.id))];
-        }
         return [...unique, ...prev];
       });
       cursorRef.current = nextCursor;
       setHasMore(!!nextCursor);
+      return true;
     } catch (err) {
       if (activeConversationIdRef.current === requestedConversationId && requestId === requestIdRef.current) {
         setMessagesError(err instanceof Error ? err.message : 'Failed to load messages');
       }
+      return false;
     } finally {
       if (requestId === requestIdRef.current && activeConversationIdRef.current === requestedConversationId) {
         isLoadingRef.current = false;
@@ -190,15 +192,30 @@ export function useMessaging(conversationId?: string) {
   }, []);
 
   // Resynchronize conversations and the open thread after the socket recovers
-  // from a dropped connection so messages missed while offline are fetched.
+  // from a dropped connection so messages missed while offline are fetched,
+  // marked read on the server, and reconciled with the inbox.
   useEffect(() => {
     if (!authenticated || !address) return;
     return messagingSocket.on('reconnected', () => {
-      void loadConversations();
       const activeId = activeConversationIdRef.current;
-      if (activeId) void loadMessages(activeId);
+      if (!activeId) {
+        void loadConversations();
+        return;
+      }
+      void (async () => {
+        const synced = await loadMessages(activeId);
+        if (synced && activeConversationIdRef.current === activeId) {
+          try {
+            await markAsRead(activeId);
+            clearUnread(activeId);
+          } catch {
+            // Reconcile inbox state even if persisting read position fails.
+          }
+        }
+        await loadConversations();
+      })();
     });
-  }, [address, authenticated, loadConversations, loadMessages]);
+  }, [address, authenticated, clearUnread, loadConversations, loadMessages]);
 
   // Conversation-scoped history + subscriptions
   // Resets only when conversation identity changes; stable while loading toggles
