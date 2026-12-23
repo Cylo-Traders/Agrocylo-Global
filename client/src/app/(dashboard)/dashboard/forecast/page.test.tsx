@@ -104,4 +104,44 @@ describe("ForecastDashboardPage", () => {
       expect(counts.some((count) => count > 0)).toBe(true);
     });
   });
+
+  it("displays the first projected price rather than repeating the last observed price (#1656)", async () => {
+    mockUseMyProducts.mockReturnValue({
+      data: { items: [{ id: "p1", name: "Maize", location: "Rift Valley", price_per_unit: "12" }] },
+      isLoading: false,
+    } as unknown as MyProductsResult);
+    fetchForecastObservations.mockResolvedValue({
+      priceObservations: [
+        { period: "2026-01-01", price: 10, observedAt: "2026-01-01T00:00:00.000Z" },
+        { period: "2026-02-01", price: 12, observedAt: "2026-02-01T00:00:00.000Z" },
+        { period: "2026-03-01", price: 14, observedAt: "2026-03-01T00:00:00.000Z" },
+      ],
+      yieldEstimates: [],
+    });
+
+    render(<ForecastDashboardPage />);
+    await waitFor(() => expect(screen.getByText("14.00")).toBeInTheDocument());
+    expect(
+      screen.getByText(/Forecast \(estimated from observed history\): 16\.00/i),
+    ).toBeInTheDocument();
+  });
+
+  it("shows the single observed price in summary metrics with a distinct non-empty chart message (#1659)", async () => {
+    mockUseMyProducts.mockReturnValue({
+      data: { items: [{ id: "p1", name: "Maize", location: "Rift Valley", price_per_unit: "12" }] },
+      isLoading: false,
+    } as unknown as MyProductsResult);
+    fetchForecastObservations.mockResolvedValue({
+      priceObservations: [
+        { period: "2026-01-01", price: 18.5, observedAt: "2026-01-01T00:00:00.000Z" },
+      ],
+      yieldEstimates: [],
+    });
+
+    render(<ForecastDashboardPage />);
+    await waitFor(() => expect(screen.getByText("18.50")).toBeInTheDocument());
+    expect(screen.getByText(/Not enough observed history for a trend or forecast/i)).toBeInTheDocument();
+    expect(screen.queryByText(/No observed regional price history/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Forecast \(estimated from observed history\)/i)).not.toBeInTheDocument();
+  });
 });

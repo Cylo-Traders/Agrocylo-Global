@@ -39,6 +39,21 @@ describe("forecastService", () => {
     it("does not fabricate history from sparse observations", () => {
       expect(buildPriceIndexSeries([{ period: "2026-01", price: 10, observedAt: "2026-01-01" }])).toEqual([]);
     });
+
+    it("keeps bridge on last observed point and sets Forecast 1 to first projected value (#1656)", () => {
+      const series = buildPriceIndexSeries([
+        { period: "2026-01", price: 10, observedAt: "2026-01-01" },
+        { period: "2026-02", price: 12, observedAt: "2026-02-01" },
+        { period: "2026-03", price: 14, observedAt: "2026-03-01" },
+      ]);
+      const lastObserved = series[2]!;
+      const firstForecast = series.find((p) => p.price == null && p.forecast != null)!;
+      expect(lastObserved.price).toBe(14);
+      expect(lastObserved.forecast).toBe(14);
+      expect(firstForecast.period).toBe("Forecast 1");
+      expect(firstForecast.forecast).toBe(16);
+      expect(firstForecast.forecast).not.toBe(lastObserved.price);
+    });
   });
 
   describe("buildYieldEstimates", () => {
@@ -78,7 +93,21 @@ describe("forecastService", () => {
       });
       expect(data.sparse).toBe(false);
       expect(data.priceIndex.length).toBeGreaterThan(0);
+      expect(data.latestObservedPrice).toBe(10);
+      expect(data.observedPriceCount).toBe(3);
       expect(data.yieldEstimates).toEqual([{ season: "Maize Q1", estimated: 50, actual: 48 }]);
+    });
+
+    it("preserves latestObservedPrice for a single observation without fabricating a trend (#1659)", () => {
+      const data = buildForecastDashboard({
+        region: "Rift Valley",
+        crop: "Maize",
+        priceObservations: [{ period: "2026-01", price: 18.5, observedAt: "2026-01-01" }],
+      });
+      expect(data.latestObservedPrice).toBe(18.5);
+      expect(data.observedPriceCount).toBe(1);
+      expect(data.priceIndex).toEqual([]);
+      expect(data.sparse).toBe(false);
     });
   });
 });

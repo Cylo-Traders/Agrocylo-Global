@@ -125,9 +125,11 @@ export default function ForecastDashboardPage() {
     (p): p is PriceIndexPoint & { price: number } =>
       typeof p.price === "number" && Number.isFinite(p.price) && p.price > 0,
   );
-  const latestPrice = observedPriceSeries.length
-    ? observedPriceSeries[observedPriceSeries.length - 1]!.price
-    : null;
+  const latestPrice =
+    dashboard.latestObservedPrice ??
+    (observedPriceSeries.length
+      ? observedPriceSeries[observedPriceSeries.length - 1]!.price
+      : null);
   const nextForecast =
     dashboard.priceIndex.find(
       (p) => p.price == null && p.forecast != null && Number.isFinite(p.forecast),
@@ -138,7 +140,8 @@ export default function ForecastDashboardPage() {
   const avgYield = estimatedYields.length
     ? estimatedYields.reduce((sum, y) => sum + y.estimated, 0) / estimatedYields.length
     : null;
-  const hasObservedHistory = observedPriceSeries.length > 0;
+  const hasObservedHistory = dashboard.observedPriceCount > 0;
+  const hasTrendSeries = observedPriceSeries.length >= 2;
   const hasYieldEstimates = estimatedYields.length > 0;
   const pageLoading = isLoading || observationsLoading;
 
@@ -170,7 +173,9 @@ export default function ForecastDashboardPage() {
             change={
               nextForecast != null
                 ? `Forecast (estimated from observed history): ${Number(nextForecast).toFixed(2)}`
-                : "No observed price history"
+                : hasObservedHistory
+                  ? "Not enough history to project a trend"
+                  : "No observed price history"
             }
           />
           <StatCard
@@ -220,6 +225,18 @@ export default function ForecastDashboardPage() {
                   Rough estimate from current listings only (not observed history): {listingEstimate.toFixed(2)} per unit.
                 </p>
               )}
+            </div>
+          ) : !pageLoading && !hasTrendSeries ? (
+            <div className="bg-card rounded-2xl border p-10 text-center">
+              <BarChart3 className="text-muted-foreground mx-auto mb-3 size-8" />
+              <h3 className="text-lg font-semibold">
+                Not enough observed history for a trend or forecast
+              </h3>
+              <p className="text-muted-foreground mt-1 text-sm">
+                1 observed regional price recorded
+                {latestPrice != null ? ` (${latestPrice.toFixed(2)})` : ""}. At least 2 timestamped
+                observations are needed to calculate a trend or forecast.
+              </p>
             </div>
           ) : (
             <div className="bg-card rounded-2xl border p-6">
