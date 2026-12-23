@@ -47,6 +47,47 @@ function cropPlanErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
+export function validateCropPlanNumericFields(
+  expectedVolumeRaw: string,
+  reminderDaysBeforeRaw: string,
+):
+  | { ok: true; expectedVolume: number | null; reminderDaysBefore: number }
+  | { ok: false; error: string } {
+  const trimmedVolume = expectedVolumeRaw.trim();
+  let parsedVolume: number | null = null;
+  if (trimmedVolume !== "") {
+    const numericVolume = Number(trimmedVolume);
+    if (!Number.isFinite(numericVolume) || numericVolume <= 0) {
+      return {
+        ok: false,
+        error: "Expected volume must be a positive number when provided.",
+      };
+    }
+    parsedVolume = numericVolume;
+  }
+
+  const trimmedReminder = reminderDaysBeforeRaw.trim();
+  if (!/^-?\d+$/.test(trimmedReminder)) {
+    return {
+      ok: false,
+      error: "Reminder days before harvest must be a whole number between 0 and 365.",
+    };
+  }
+  const parsedReminder = Number(trimmedReminder);
+  if (!Number.isInteger(parsedReminder) || parsedReminder < 0 || parsedReminder > 365) {
+    return {
+      ok: false,
+      error: "Reminder days before harvest must be a whole number between 0 and 365.",
+    };
+  }
+
+  return {
+    ok: true,
+    expectedVolume: parsedVolume,
+    reminderDaysBefore: parsedReminder,
+  };
+}
+
 export default function CropPlansPage() {
   const { address, authenticated } = useWallet();
   const { profile, isLoaded: profileLoaded, error: profileError } = useProfile();
@@ -141,6 +182,15 @@ export default function CropPlansPage() {
       return;
     }
 
+    const numericValidation = validateCropPlanNumericFields(
+      expectedVolume,
+      reminderDaysBefore,
+    );
+    if (!numericValidation.ok) {
+      setFormError(numericValidation.error);
+      return;
+    }
+
     setLoading(true);
     try {
       await apiRequest<CropPlan>("/crop-plans", {
@@ -150,10 +200,10 @@ export default function CropPlansPage() {
           plantedDate,
           expectedHarvestStart,
           expectedHarvestEnd,
-          expectedVolume: expectedVolume ? parseFloat(expectedVolume) : null,
+          expectedVolume: numericValidation.expectedVolume,
           unit,
           region,
-          reminderDaysBefore: parseInt(reminderDaysBefore, 10),
+          reminderDaysBefore: numericValidation.reminderDaysBefore,
         },
       });
 
@@ -243,7 +293,7 @@ export default function CropPlansPage() {
                   <span className="font-medium">Creating as:</span> {address}
                 </div>
                 {formError && (
-                  <div className="mb-4 rounded-xl bg-destructive/10 p-3 text-sm text-destructive font-medium">
+                  <div role="alert" className="mb-4 rounded-xl bg-destructive/10 p-3 text-sm text-destructive font-medium">
                     {formError}
                   </div>
                 )}
@@ -254,8 +304,9 @@ export default function CropPlansPage() {
                 )}
                 <form onSubmit={handleSubmitPlan} className="space-y-4 text-sm">
                   <div>
-                    <label className="block font-medium mb-1">Crop Name *</label>
+                    <label htmlFor="crop-plan-name" className="block font-medium mb-1">Crop Name *</label>
                     <input
+                      id="crop-plan-name"
                       type="text"
                       required
                       placeholder="e.g. Cassava, Maize, Yam"
@@ -265,8 +316,9 @@ export default function CropPlansPage() {
                     />
                   </div>
                   <div>
-                    <label className="block font-medium mb-1">Planted Date *</label>
+                    <label htmlFor="crop-plan-planted-date" className="block font-medium mb-1">Planted Date *</label>
                     <input
+                      id="crop-plan-planted-date"
                       type="date"
                       required
                       value={plantedDate}
@@ -276,8 +328,9 @@ export default function CropPlansPage() {
                   </div>
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <label className="block font-medium mb-1">Harvest Start *</label>
+                      <label htmlFor="crop-plan-harvest-start" className="block font-medium mb-1">Harvest Start *</label>
                       <input
+                        id="crop-plan-harvest-start"
                         type="date"
                         required
                         value={expectedHarvestStart}
@@ -286,8 +339,9 @@ export default function CropPlansPage() {
                       />
                     </div>
                     <div>
-                      <label className="block font-medium mb-1">Harvest End *</label>
+                      <label htmlFor="crop-plan-harvest-end" className="block font-medium mb-1">Harvest End *</label>
                       <input
+                        id="crop-plan-harvest-end"
                         type="date"
                         required
                         value={expectedHarvestEnd}
@@ -298,9 +352,12 @@ export default function CropPlansPage() {
                   </div>
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <label className="block font-medium mb-1">Expected Volume</label>
+                      <label htmlFor="crop-plan-expected-volume" className="block font-medium mb-1">Expected Volume</label>
                       <input
+                        id="crop-plan-expected-volume"
                         type="number"
+                        min="0.01"
+                        step="any"
                         placeholder="e.g. 500"
                         value={expectedVolume}
                         onChange={(e) => setExpectedVolume(e.target.value)}
@@ -308,8 +365,9 @@ export default function CropPlansPage() {
                       />
                     </div>
                     <div>
-                      <label className="block font-medium mb-1">Unit</label>
+                      <label htmlFor="crop-plan-unit" className="block font-medium mb-1">Unit</label>
                       <input
+                        id="crop-plan-unit"
                         type="text"
                         placeholder="kg / bags"
                         value={unit}
@@ -319,8 +377,9 @@ export default function CropPlansPage() {
                     </div>
                   </div>
                   <div>
-                    <label className="block font-medium mb-1">Region</label>
+                    <label htmlFor="crop-plan-region" className="block font-medium mb-1">Region</label>
                     <input
+                      id="crop-plan-region"
                       type="text"
                       placeholder="Region or Zone"
                       value={region}
@@ -329,12 +388,16 @@ export default function CropPlansPage() {
                     />
                   </div>
                   <div>
-                    <label className="block font-medium mb-1 flex items-center gap-1">
+                    <label htmlFor="crop-plan-reminder-days" className="block font-medium mb-1 flex items-center gap-1">
                       <Bell className="size-4 text-primary" />
                       Reminder Days Before Harvest
                     </label>
                     <input
+                      id="crop-plan-reminder-days"
                       type="number"
+                      min="0"
+                      max="365"
+                      step="1"
                       value={reminderDaysBefore}
                       onChange={(e) => setReminderDaysBefore(e.target.value)}
                       className="w-full rounded-xl border border-input bg-background px-3 py-2 text-sm"
