@@ -236,6 +236,7 @@ router.get(
         ],
       },
       include: {
+        archives: { where: { walletAddress: walletAddress.toLowerCase() } },
         messages: {
           where: { deletedAt: null },
           orderBy: { createdAt: 'desc' },
@@ -259,15 +260,27 @@ router.get(
       res,
       ConversationListResponseSchema,
       200,
-      conversations.map((row, index) => {
-        const { messages, readStates, ...conversation } = row;
-        void readStates;
-        return {
+      conversations
+        .map((row, index) => {
+          const { messages, readStates, archives, ...conversation } = row;
+          void readStates;
+          return {
+            conversation,
+            archive: archives[0],
+            lastMessage: messages[0] ?? null,
+            unreadCount: unreadCounts[index] ?? 0,
+          };
+        })
+        .filter(
+          ({ archive, lastMessage }) =>
+            !archive ||
+            (!!lastMessage && lastMessage.createdAt > archive.archivedAt),
+        )
+        .map(({ conversation, lastMessage, unreadCount }) => ({
           ...conversation,
-          lastMessage: messages[0] ?? null,
-          unreadCount: unreadCounts[index] ?? 0,
-        };
-      }),
+          lastMessage,
+          unreadCount,
+        })),
     );
   }),
 );
@@ -843,6 +856,30 @@ router.delete(
     broadcastTo(participantCheck.otherParty, 'message.deleted', {
       id: messageId,
       conversationId: id,
+    });
+
+    res.status(204).send();
+  }),
+);
+
+// POST /conversations/:id/archive (hides the conversation for the caller only)
+router.post(
+  '/conversations/:id/archive',
+  requireWallet,
+  validateParams(ConversationIdParamSchema),
+  asyncHandler(async (req: WalletRequest, res: Response) => {
+    const walletAddress = req.walletAddress!.toLowerCase();
+    const { id } = req.params;
+
+    if (!(await checkParticipant(id, walletAddress))) {
+      problemDetail(res, req, 403, 'Forbidden', 'Not a participant in this conversation');
+      return;
+    }
+
+    await prisma.conversationArchive.upsert({
+      where: { conversationId_walletAddress: { conversationId: id, walletAddress } },
+      update: { archivedAt: new Date() },
+      create: { conversationId: id, walletAddress },
     });
 
     res.status(204).send();

@@ -32,6 +32,9 @@ vi.mock('../db/client.js', () => ({
     messageReport: {
       create: vi.fn(),
     },
+    conversationArchive: {
+      upsert: vi.fn(),
+    },
   },
   connectDB: vi.fn(),
 }));
@@ -45,9 +48,9 @@ const mockWalletA =
   'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 const mockWalletB =
   'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
-const mockConversationId = '11111111-1111-1111-1111-111111111111';
-const mockMessageId = '22222222-2222-2222-2222-222222222222';
-const mockCampaignId = '33333333-3333-3333-3333-333333333333';
+const mockConversationId = '11111111-1111-4111-8111-111111111111';
+const mockMessageId = '22222222-2222-4222-8222-222222222222';
+const mockCampaignId = '33333333-3333-4333-8333-333333333333';
 
 describe('POST /api/v1/conversations/:id/messages', () => {
   beforeEach(() => {
@@ -396,5 +399,77 @@ describe('Message content length boundary', () => {
       expect(response.status).toBe(200);
       expect(prisma.conversation.update).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('POST /api/v1/conversations/:id/archive', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    (verifySession as any).mockResolvedValue({
+      walletAddress: mockWalletA,
+      sessionToken: mockToken,
+    });
+  });
+
+  it('archives for the calling wallet only (lowercased) and returns 204', async () => {
+    (prisma.conversation.findUnique as any).mockResolvedValue({
+      id: mockConversationId,
+      investorAddress: mockWalletA.toLowerCase(),
+      farmerAddress: mockWalletB.toLowerCase(),
+      campaignId: mockCampaignId,
+    });
+    (prisma.conversationArchive.upsert as any).mockResolvedValue({});
+
+    const response = await request(app)
+      .post(`/api/v1/conversations/${mockConversationId}/archive`)
+      .set('Authorization', `Bearer ${mockToken}`);
+
+    expect(response.status).toBe(204);
+    const arg = (prisma.conversationArchive.upsert as any).mock.calls[0][0];
+    expect(arg.create).toEqual({
+      conversationId: mockConversationId,
+      walletAddress: mockWalletA.toLowerCase(),
+    });
+  });
+
+  it('rejects a non-participant and stores nothing', async () => {
+    (prisma.conversation.findUnique as any).mockResolvedValue({
+      id: mockConversationId,
+      investorAddress: 'GCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC',
+      farmerAddress: 'GDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD',
+      campaignId: mockCampaignId,
+    });
+
+    const response = await request(app)
+      .post(`/api/v1/conversations/${mockConversationId}/archive`)
+      .set('Authorization', `Bearer ${mockToken}`);
+
+    expect(response.status).toBe(403);
+    expect(prisma.conversationArchive.upsert).not.toHaveBeenCalled();
+  });
+
+  it('hides an archived conversation from the list until a newer message arrives', async () => {
+    (prisma.message as any).count = vi.fn().mockResolvedValue(0);
+    (prisma.conversation as any).findMany = vi.fn().mockResolvedValue([
+      {
+        id: mockConversationId,
+        campaignId: mockCampaignId,
+        investorAddress: mockWalletA.toLowerCase(),
+        farmerAddress: mockWalletB.toLowerCase(),
+        isArchived: false,
+        createdAt: new Date('2026-12-01T00:00:00Z'),
+        updatedAt: new Date('2026-12-02T00:00:00Z'),
+        archives: [{ archivedAt: new Date('2026-12-03T00:00:00Z') }],
+        readStates: [],
+        messages: [{ id: mockMessageId, createdAt: new Date('2026-12-02T00:00:00Z') }],
+      },
+    ]);
+
+    const response = await request(app)
+      .get('/api/v1/conversations')
+      .set('Authorization', `Bearer ${mockToken}`);
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual([]);
   });
 });

@@ -32,7 +32,6 @@ interface ChatWindowProps {
   onBack?: () => void;
   onBlock?: () => void;
   onReport?: (messageId: string, reason: string) => Promise<void> | void;
-  onMute?: () => void;
   onSearch?: (query: string) => Promise<Message[]>;
 }
 
@@ -56,7 +55,6 @@ export default function ChatWindow({
   onBack,
   onBlock,
   onReport,
-  onMute,
   onSearch,
 }: ChatWindowProps) {
   const [input, setInput] = useState('');
@@ -307,11 +305,6 @@ export default function ChatWindow({
               </svg>
             </button>
             <div className="absolute right-0 mt-2 w-48 bg-white rounded-lg shadow-lg border border-gray-200 hidden group-hover:block z-50">
-              {onMute && (
-                <button onClick={onMute} className="w-full px-4 py-2 text-left text-sm hover:bg-gray-50 flex items-center gap-2">
-                  <span>🔕</span> Mute conversation
-                </button>
-              )}
               {onBlock && (
                 <button onClick={onBlock} className="w-full px-4 py-2 text-left text-sm hover:bg-gray-50 text-red-600 flex items-center gap-2">
                   <span>🚫</span> Block user
