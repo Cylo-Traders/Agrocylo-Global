@@ -104,4 +104,49 @@ describe("ForecastDashboardPage", () => {
       expect(counts.some((count) => count > 0)).toBe(true);
     });
   });
+
+  it("scopes yield chart and avg yield stat to the selected crop and region across multi-crop/region plans (#1662)", async () => {
+    mockUseMyProducts.mockReturnValue({
+      data: {
+        items: [
+          {
+            id: "p1",
+            name: "Maize",
+            category: "Grains",
+            location: "Rift Valley",
+            price_per_unit: "12.5",
+            stock_quantity: "100",
+            currency: "USDC",
+          },
+        ],
+      },
+      isLoading: false,
+    } as unknown as MyProductsResult);
+
+    fetchForecastObservations.mockResolvedValue({
+      priceObservations: [],
+      yieldEstimates: [
+        { season: "Maize 2026 Q1", crop: "Maize", region: "Rift Valley", estimated: 400, actual: null },
+        { season: "Maize 2026 Q2", crop: "Maize", region: "Rift Valley", estimated: 600, actual: null },
+        { season: "Maize 2026 Q3", crop: "Maize", region: "Eastern", estimated: 2000, actual: null },
+        { season: "Cassava 2026 Q1", crop: "Cassava", region: "Rift Valley", estimated: 3000, actual: null },
+      ],
+    });
+
+    render(<ForecastDashboardPage />);
+
+    await waitFor(() => expect(screen.getByText("Seasonal yield estimates")).toBeInTheDocument());
+    expect(fetchForecastObservations).toHaveBeenCalledWith({
+      crop: "Maize",
+      region: "Rift Valley",
+      currency: "USDC",
+    });
+
+    // Only the 2 Maize + Rift Valley plans (400 and 600) should be included -> avg = 500.0
+    expect(screen.getByText("500.0")).toBeInTheDocument();
+    await waitFor(() => {
+      const counts = screen.getAllByTestId("chart-stub").map((el) => Number(el.textContent));
+      expect(counts).toEqual([2]);
+    });
+  });
 });

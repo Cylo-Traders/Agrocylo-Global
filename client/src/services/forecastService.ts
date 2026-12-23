@@ -63,6 +63,8 @@ export interface ObservedPricePoint {
 
 export interface ObservedYieldPoint {
   season: string;
+  crop?: string | null;
+  region?: string | null;
   estimated: number;
   actual?: number | null;
   observedAt?: string;
@@ -127,14 +129,31 @@ export function buildPriceIndexSeries(
   }));
 }
 
-/** Yield estimates from provenanced records only. No fabricated actuals. */
+/** Yield estimates from provenanced records only, scoped to the selected crop and region. */
 export function buildYieldEstimates(
   crop: string,
   observations: ObservedYieldPoint[],
+  region?: string | null,
 ): YieldEstimatePoint[] {
   if (!observations.length) return [];
+  const normalizedCrop = crop.trim().toLowerCase();
+  const filterByCrop = normalizedCrop !== "" && normalizedCrop !== "crop";
+  const normalizedRegion = region?.trim().toLowerCase() ?? "";
+  const filterByRegion =
+    normalizedRegion !== "" && normalizedRegion !== "unknown region";
+
   return observations
-    .filter((o) => Number.isFinite(o.estimated) && o.estimated > 0)
+    .filter((o) => {
+      if (!Number.isFinite(o.estimated) || o.estimated <= 0) return false;
+      if (filterByCrop && o.crop != null && o.crop.trim() !== "") {
+        if (o.crop.trim().toLowerCase() !== normalizedCrop) return false;
+      }
+      if (filterByRegion && o.region !== undefined) {
+        const obsRegion = o.region?.trim().toLowerCase() ?? "";
+        if (obsRegion !== normalizedRegion) return false;
+      }
+      return true;
+    })
     .map((o) => ({
       season: o.season.includes(crop) ? o.season : `${crop} ${o.season}`,
       estimated: o.estimated,
@@ -156,7 +175,7 @@ export function buildForecastDashboard(input: {
   const priceObservations = input.priceObservations ?? [];
   const yieldObservations = input.yieldObservations ?? [];
   const priceIndex = buildPriceIndexSeries(priceObservations);
-  const yieldEstimates = buildYieldEstimates(crop, yieldObservations);
+  const yieldEstimates = buildYieldEstimates(crop, yieldObservations, input.region);
   const sparse = priceIndex.length === 0 && yieldEstimates.length === 0;
 
   return { region, crop, priceIndex, yieldEstimates, sparse };

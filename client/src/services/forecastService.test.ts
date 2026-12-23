@@ -55,6 +55,25 @@ describe("forecastService", () => {
       expect(rows[0]?.actual).toBeNull();
       expect(rows[1]?.actual).toBeNull();
     });
+
+    it("scopes yield estimates to the selected crop and region when metadata is present (#1662)", () => {
+      const rows = buildYieldEstimates(
+        "Maize",
+        [
+          { season: "Maize 2026 Q1", crop: "maize", region: "Rift Valley", estimated: 400 },
+          { season: "Maize 2026 Q2", crop: "Maize", region: "rift valley", estimated: 600 },
+          { season: "Maize 2026 Q3", crop: "Maize", region: "Western", estimated: 900 },
+          { season: "Beans 2026 Q1", crop: "Beans", region: "Rift Valley", estimated: 1200 },
+          { season: "Maize 2026 Q4", crop: "Maize", region: null, estimated: 750 },
+        ],
+        "Rift Valley",
+      );
+
+      expect(rows).toEqual([
+        { season: "Maize 2026 Q1", estimated: 400, actual: null },
+        { season: "Maize 2026 Q2", estimated: 600, actual: null },
+      ]);
+    });
   });
 
   describe("buildForecastDashboard", () => {
