@@ -270,14 +270,6 @@ export async function unblockUser(conversationId: string, userId: string): Promi
   await apiRequest(`${CONVERSATIONS_API}/${conversationId}/unblock`, { method: 'POST', body: { blockedAddress: userId } });
 }
 
-export async function muteConversation(conversationId: string): Promise<void> {
-  await apiRequest(`${CONVERSATIONS_API}/${conversationId}/mute`, { method: 'POST' });
-}
-
-export async function unmuteConversation(conversationId: string): Promise<void> {
-  await apiRequest(`${CONVERSATIONS_API}/${conversationId}/unmute`, { method: 'POST' });
-}
-
 export async function archiveConversation(conversationId: string): Promise<void> {
   await apiRequest(`${CONVERSATIONS_API}/${conversationId}/archive`, { method: 'POST' });
 }

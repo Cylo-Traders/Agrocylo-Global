@@ -13,7 +13,7 @@ import { Button } from "@/components/ui/button";
 import { useMessaging } from '../../hooks/useMessaging';
 import ConversationList from '../../components/ConversationList';
 import ChatWindow from '../../components/ChatWindow';
-import { blockUser, muteConversation, archiveConversation, reportMessage } from '../../services/messagingService';
+import { blockUser, archiveConversation, reportMessage } from '../../services/messagingService';
 import { useWallet } from '../../hooks/useWallet';
 import { normalizeParticipantId } from '../../types/messaging';
 
@@ -28,6 +28,7 @@ export default function MessagesPage({ initialConversationId }: MessagesPageProp
     initialConversationId,
   );
   const [blockConfirmUser, setBlockConfirmUser] = useState<{ id: string; name: string } | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const {
     conversations,
     messages,
@@ -66,15 +67,16 @@ export default function MessagesPage({ initialConversationId }: MessagesPageProp
     setBlockConfirmUser(null);
   };
 
-  const handleMute = async () => {
-    if (!currentConversation) return;
-    await muteConversation(currentConversation.id);
-  };
-
-  const handleArchive = async () => {
-    if (!currentConversation) return;
-    await archiveConversation(currentConversation.id);
-    setActiveConversationId(undefined);
+  const handleArchive = async (id: string) => {
+    setActionError(null);
+    try {
+      await archiveConversation(id);
+    } catch {
+      setActionError('Could not archive the conversation. Check your connection and try again.');
+      return;
+    }
+    if (id === activeConversationId) setActiveConversationId(undefined);
+    await refreshConversations();
   };
 
   const handleReport = async (messageId: string, reason: string) => {
@@ -86,6 +88,12 @@ export default function MessagesPage({ initialConversationId }: MessagesPageProp
 
   return (
     <div className="h-screen flex bg-gray-50 overflow-x-hidden">
+      {actionError && (
+        <div role="alert" className="fixed bottom-4 left-4 right-4 md:right-auto z-50 rounded bg-red-600 px-4 py-3 text-sm text-white shadow-lg">
+          {actionError}
+          <button type="button" onClick={() => setActionError(null)} className="ml-3 underline">Dismiss</button>
+        </div>
+      )}
       {/* Sidebar - Conversation List */}
       <div
         data-testid="conversation-list-pane"
@@ -99,7 +107,6 @@ export default function MessagesPage({ initialConversationId }: MessagesPageProp
           error={conversationsError}
           onRetry={() => { void refreshConversations(); }}
           onSelect={setActiveConversationId}
-          onMute={handleMute}
           onArchive={handleArchive}
         />
       </div>
@@ -128,7 +135,6 @@ export default function MessagesPage({ initialConversationId }: MessagesPageProp
             onBack={() => setActiveConversationId(undefined)}
             onBlock={handleBlock}
             onReport={handleReport}
-            onMute={handleMute}
             onSearch={searchMessages}
           />
         ) : (

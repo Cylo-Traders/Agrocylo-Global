@@ -10,7 +10,6 @@ interface ConversationListProps {
   onRetry?: () => void;
   onSelect: (id: string) => void;
   onArchive?: (id: string) => void;
-  onMute?: (id: string) => void;
 }
 
 export default function ConversationList({
@@ -22,7 +21,6 @@ export default function ConversationList({
   onRetry,
   onSelect,
   onArchive,
-  onMute,
 }: ConversationListProps) {
   const formatTime = (date: Date) => {
     const now = new Date();
@@ -123,6 +121,19 @@ export default function ConversationList({
                             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2" />
                           </svg>
                         </span>
+                      )}
+                      {onArchive && (
+                        <button
+                          type="button"
+                          aria-label={`Archive conversation with ${otherParticipant?.name || 'Unknown'}`}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onArchive(conv.id);
+                          }}
+                          className="ml-auto text-xs text-gray-500 hover:text-gray-900 underline"
+                        >
+                          Archive
+                        </button>
                       )}
                       {otherParticipant?.role === 'farmer' && (
                         <span className="px-1.5 py-0.5 bg-green-100 text-green-700 text-xs rounded">Farmer</span>

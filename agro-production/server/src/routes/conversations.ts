@@ -208,6 +208,7 @@ router.get(
         ],
       },
       include: {
+        archives: { where: { walletAddress: walletAddress.toLowerCase() } },
         messages: {
           where: { deletedAt: null },
           orderBy: { createdAt: 'desc' },
@@ -221,7 +222,10 @@ router.get(
       res,
       ConversationListResponseSchema,
       200,
-      conversations.map(({ messages, ...conversation }) => ({
+      conversations
+        .filter(({ archives, messages }) =>
+          !archives[0] || (!!messages[0] && messages[0].createdAt > archives[0].archivedAt))
+        .map(({ messages, archives, ...conversation }) => ({
         ...conversation,
         lastMessage: messages[0] ?? null,
       })),
@@ -725,6 +729,30 @@ router.delete(
     broadcastTo(participantCheck.otherParty, 'message.deleted', {
       id: messageId,
       conversationId: id,
+    });
+
+    res.status(204).send();
+  }),
+);
+
+// POST /conversations/:id/archive (hides the conversation for the caller only)
+router.post(
+  '/conversations/:id/archive',
+  requireWallet,
+  validateParams(ConversationIdParamSchema),
+  asyncHandler(async (req: WalletRequest, res: Response) => {
+    const walletAddress = req.walletAddress!.toLowerCase();
+    const { id } = req.params;
+
+    if (!(await checkParticipant(id, walletAddress))) {
+      problemDetail(res, req, 403, 'Forbidden', 'Not a participant in this conversation');
+      return;
+    }
+
+    await prisma.conversationArchive.upsert({
+      where: { conversationId_walletAddress: { conversationId: id, walletAddress } },
+      update: { archivedAt: new Date() },
+      create: { conversationId: id, walletAddress },
     });
 
     res.status(204).send();
