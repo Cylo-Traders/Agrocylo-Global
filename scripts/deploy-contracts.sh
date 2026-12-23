@@ -5,7 +5,7 @@
 #   1. governance          — standalone; every other contract verifies it before
 #                            accepting a governance address, so it goes first.
 #   2. escrow              — marketplace escrow (contracts/escrow)
-#      production_escrow   — campaign escrow (agro-production/contract/production_escrow)
+#      production_escrow   — campaign escrow (contracts/production_escrow)
 #      registry           — order / reputation registry
 #      investment_basket  — batched campaign investments
 #   3. cross-wiring, in this order (matters — see below):
@@ -120,14 +120,22 @@ case "$NETWORK" in
         NETWORK_PASSPHRASE="Public Global Stellar Network ; September 2015" ;;
 esac
 
-# Issue #843: initializing in the same transaction as deployment is *mandatory*
-# on mainnet — it removes the front-running window between `contract deploy`
-# and the maintainer's separate `initialize` call. Off-mainnet the classic
-# deploy-then-initialize flow is fine (no funds at stake), but can be opted in
-# with ATOMIC_INIT=true.
-ATOMIC_INIT=false
-[[ "$NETWORK" == "mainnet" || "${ATOMIC_INIT:-false}" == "true" ]] && ATOMIC_INIT=true
-[[ "${ATOMIC_INIT_DISABLE:-false}" == "true" ]] && ATOMIC_INIT=false
+# Issue #1288: honor caller ATOMIC_INIT=true off-mainnet, forbid disabling atomic
+# init on mainnet, and never overwrite caller inputs before reading them.
+CALLER_ATOMIC_INIT="${ATOMIC_INIT:-false}"
+if [[ "$NETWORK" == "mainnet" ]]; then
+    if [[ "${ATOMIC_INIT_DISABLE:-false}" == "true" ]]; then
+        echo "Error: ATOMIC_INIT_DISABLE=true is forbidden on mainnet" >&2
+        exit 1
+    fi
+    ATOMIC_INIT=true
+elif [[ "${ATOMIC_INIT_DISABLE:-false}" == "true" ]]; then
+    ATOMIC_INIT=false
+elif [[ "$CALLER_ATOMIC_INIT" == "true" ]]; then
+    ATOMIC_INIT=true
+else
+    ATOMIC_INIT=false
+fi
 
 # ---------------------------------------------------------------------------
 # CLI detection
@@ -148,11 +156,11 @@ NET_ARGS=(--rpc-url "$RPC_URL" --network-passphrase "$NETWORK_PASSPHRASE")
 # ---------------------------------------------------------------------------
 CONTRACTS=(governance escrow production_escrow registry investment_basket)
 declare -A DIR=(
-    [governance]="agro-production/contract/governance"
+    [governance]="contracts/governance"
     [escrow]="contracts/escrow"
-    [production_escrow]="agro-production/contract/production_escrow"
-    [registry]="agro-production/contract/registry"
-    [investment_basket]="agro-production/contract/investment_basket"
+    [production_escrow]="contracts/production_escrow"
+    [registry]="contracts/registry"
+    [investment_basket]="contracts/investment_basket"
 )
 declare -A WASM=(
     [governance]="governance.wasm"
@@ -175,10 +183,15 @@ GOV_VOTING_PERIOD_SECS="${GOV_VOTING_PERIOD_SECS:-259200}"
 GOV_TIMELOCK_SECS="${GOV_TIMELOCK_SECS:-172800}"
 GOV_UPGRADE_TIMELOCK_SECS="${GOV_UPGRADE_TIMELOCK_SECS:-604800}"
 GOV_QUORUM_WEIGHT="${GOV_QUORUM_WEIGHT:-1}"
+GOV_VOTERS="${GOV_VOTERS:-}"
 
 if [[ "$VERIFY_ONLY" == "false" ]]; then
     [[ -n "$FEE_COLLECTOR" ]] || { echo "Error: FEE_COLLECTOR is required" >&2; exit 1; }
     [[ -n "$SUPPORTED_TOKENS" ]] || { echo "Error: SUPPORTED_TOKENS is required" >&2; exit 1; }
+    [[ -n "$GOV_VOTERS" ]] || { echo "Error: GOV_VOTERS (comma-separated address:weight pairs) is required before governance handoff" >&2; exit 1; }
+    [[ -n "${GUARDIAN:-}" ]] || { echo "Error: GUARDIAN is required for deployment readiness" >&2; exit 1; }
+    [[ -n "${ATTESTER:-}" ]] || { echo "Error: ATTESTER is required for production_escrow attestation" >&2; exit 1; }
+    (( GOV_QUORUM_WEIGHT > 0 )) || { echo "Error: GOV_QUORUM_WEIGHT must be > 0" >&2; exit 1; }
 fi
 # comma-separated -> repeated `--supported_tokens` JSON array element args
 tokens_json() { jq -cn --arg s "$SUPPORTED_TOKENS" '$s | split(",") | map(select(length>0))'; }
@@ -194,6 +207,10 @@ echo " Manifest:   $MANIFEST_FILE"
 echo ""
 
 mkdir -p "$MANIFEST_DIR"
+if [[ "$VERIFY_ONLY" == "true" && ! -f "$MANIFEST_FILE" ]]; then
+    echo "Error: manifest $MANIFEST_FILE not found — run without --verify-only first" >&2
+    exit 1
+fi
 [[ -f "$MANIFEST_FILE" ]] || echo '{"network":"","updated":"","contracts":{},"wiring":{}}' > "$MANIFEST_FILE"
 
 # ---------------------------------------------------------------------------
@@ -219,8 +236,8 @@ invoke_read() {  # same, read-only; strips surrounding quotes from scalar JSON
 # tolerate "already done" style contract errors, fail on everything else
 invoke_idempotent() {
     local out rc
-    if out="$("$@" 2>&1)"; then printf '%s\n' "$out"; return 0; fi
-    rc=$?
+    out="$("$@" 2>&1)"; rc=$?
+    if [[ $rc -eq 0 ]]; then printf '%s\n' "$out"; return 0; fi
     if grep -qiE "AlreadyInitialized|already.initialized" <<<"$out"; then
         echo "  (already initialized — skipping)"; return 0
     fi
@@ -235,6 +252,12 @@ if [[ "$VERIFY_ONLY" == "false" && "$SKIP_BUILD" == "false" ]]; then
     for c in "${CONTRACTS[@]}"; do
         echo "  - $c"
         ( cd "${DIR[$c]}" && cargo build --release --target wasm32v1-none -q )
+        # Optimize with wasm-opt: the raw cargo output can exceed the
+        # network's maxContractSizeBytes (128 KiB on testnet/mainnet), which
+        # makes `contract upload` fail with TxSorobanInvalid.
+        _wasm="$WASM_DIR/${WASM[$c]}"
+        "$CLI" contract optimize --wasm "$_wasm" --wasm-out "$_wasm.opt" >/dev/null 2>&1
+        if [[ -f "$_wasm.opt" ]]; then mv "$_wasm.opt" "$_wasm"; fi
     done
     echo ""
 fi
@@ -279,7 +302,8 @@ init_args_for() {
 }
 
 deploy_one() {
-    local c="$1" wasm="$WASM_DIR/${WASM[$c]}" existing salt hash id \
+    local c="$1"
+    local wasm="$WASM_DIR/${WASM[$c]}" existing salt hash id \
           init_fn="" init_args="" deployed_init=false
     existing="$(cid "$c")"
     if [[ -n "$existing" && "$FORCE" == "false" ]]; then
@@ -290,11 +314,47 @@ deploy_one() {
     salt="$(printf 'agrocylo:%s:%s' "$NETWORK" "$c" | sha256sum | cut -c1-64)"
     hash="$($CLI contract install "${NET_ARGS[@]}" --source-account "$DEPLOYER" --wasm "$wasm")"
 
-    # Atomic init: only on a fresh instance (no manifest `initialized: true`).
-    # A --force redeploy onto an already-initialized instance must NOT re-run
-    # constructor-init — it would revert the whole deploy with AlreadyInitialized;
-    # that path keeps the separate idempotent initialize() step below.
-    if [[ "$ATOMIC_INIT" == "true" && "$(m_get ".contracts.\"$c\".initialized")" != "true" ]]; then
+    # Issue #1283: verify effective multisig policy for privileged roles before mainnet writes.
+    verify_multisig_role() {
+        local role="$1" addr="$2"
+        local horizon="${HORIZON_URL:-https://horizon.stellar.org}"
+        if [[ -z "$addr" ]]; then
+            echo "Error: $role address is required for mainnet deployment" >&2
+            exit 1
+        fi
+        if [[ "$addr" =~ ^C[A-Z2-7]{55}$ ]]; then
+            if [[ "${ADMIN_IS_MULTISIG_CONTRACT:-false}" != "true" ]]; then
+                echo "Error: contract account $role ($addr) requires explicit ADMIN_IS_MULTISIG_CONTRACT=true verification" >&2
+                exit 1
+            fi
+            return 0
+        fi
+        local acct_json med_threshold signer_count max_single_weight
+        acct_json="$(curl -fsSL "$horizon/accounts/$addr")" || {
+            echo "Error: failed to fetch Horizon account for $role ($addr)" >&2
+            exit 1
+        }
+        med_threshold="$(printf '%s' "$acct_json" | jq -r '.thresholds.med_threshold // 0')"
+        signer_count="$(printf '%s' "$acct_json" | jq -r '[.signers[] | select(.weight > 0)] | length')"
+        max_single_weight="$(printf '%s' "$acct_json" | jq -r '[.signers[].weight] | max // 0')"
+        if (( med_threshold <= 0 || signer_count < 2 || max_single_weight >= med_threshold )); then
+            echo "Error: $role ($addr) fails multisig policy (signers=$signer_count, max_weight=$max_single_weight, med_threshold=$med_threshold)" >&2
+            exit 1
+        fi
+    }
+    if [[ "$NETWORK" == "mainnet" ]]; then
+        verify_multisig_role "ADMIN" "$ADMIN"
+        if [[ -n "${GUARDIAN:-}" ]]; then
+            verify_multisig_role "GUARDIAN" "$GUARDIAN"
+        fi
+    fi
+
+    # Issue #1288: check actual on-chain state rather than trusting manifest initialized boolean.
+    local is_already_initialized=false
+    if [[ -n "$existing" ]] && invoke_read "$existing" get_admin >/dev/null 2>&1; then
+        is_already_initialized=true
+    fi
+    if [[ "$ATOMIC_INIT" == "true" && "$is_already_initialized" != "true" ]]; then
         init_fn="initialize"
         init_args="$(init_args_for "$c")"
         deployed_init=true
@@ -389,30 +449,71 @@ if [[ "$VERIFY_ONLY" == "false" ]]; then
         "$(invoke_read "$ESCROW" get_registry_contract || true)" "$REGISTRY" \
         invoke "$ESCROW" set_registry_contract --admin "$ADMIN" --registry "$REGISTRY"
 
-    # escrow has no getter for the router; skip when the manifest already
-    # records it, otherwise set it (tolerating a governance-gated rejection
-    # on a re-run where governance is already wired).
-    if [[ -n "$PATH_PAYMENT_ROUTER" && "$(m_get '.wiring."escrow.path_payment_router"')" != "$PATH_PAYMENT_ROUTER" ]]; then
-        echo "  + escrow.path_payment_router -> $PATH_PAYMENT_ROUTER"
-        invoke "$ESCROW" set_path_payment_router --admin "$ADMIN" --router "$PATH_PAYMENT_ROUTER" || \
-            echo "  (set_path_payment_router rejected — likely already governance-gated)"
+    # Issue #1287: verify router and production_escrow.registry from chain state without swallowing errors.
+    if [[ -n "$PATH_PAYMENT_ROUTER" ]]; then
+        wire "escrow.path_payment_router" \
+            "$(invoke_read "$ESCROW" get_path_payment_router || true)" "$PATH_PAYMENT_ROUTER" \
+            invoke "$ESCROW" set_path_payment_router --admin "$ADMIN" --router "$PATH_PAYMENT_ROUTER"
     fi
 
-    if (( FEE_RATE_BPS > 0 )); then
-        wire "escrow.fee_config" \
-            "$(invoke_read "$ESCROW" get_fee_rate_bps || true)" "$FEE_RATE_BPS" \
-            invoke "$ESCROW" set_fee_config --admin_caller "$ADMIN" --fee_collector "$FEE_COLLECTOR" --fee_rate_bps "$FEE_RATE_BPS"
-    fi
-
-    # production_escrow has no get_registry_contract getter; guard on the
-    # manifest so a converged re-run doesn't pay for a redundant write.
-    if [[ "$(m_get '.wiring."production_escrow.registry"')" != "$REGISTRY" ]]; then
-        echo "  + production_escrow.registry -> $REGISTRY"
-        invoke "$PROD_ESCROW" set_registry_contract --admin_caller "$ADMIN" --registry "$REGISTRY" || \
-            echo "  (set_registry_contract rejected — likely already governance-gated)"
+    # Issue #1289: always apply and verify fee_rate_bps (including 0) and fee_collector before governance handoff.
+    current_fee_bps="$(invoke_read "$ESCROW" get_fee_rate_bps || true)"
+    current_fee_collector="$(invoke_read "$ESCROW" get_fee_collector || true)"
+    if [[ "$current_fee_bps" != "$FEE_RATE_BPS" || "$current_fee_collector" != "$FEE_COLLECTOR" ]]; then
+        echo "  + escrow.fee_config -> rate=$FEE_RATE_BPS collector=$FEE_COLLECTOR"
+        invoke "$ESCROW" set_fee_config --admin_caller "$ADMIN" --fee_collector "$FEE_COLLECTOR" --fee_rate_bps "$FEE_RATE_BPS"
     else
-        echo "  = production_escrow.registry already $REGISTRY (per manifest)"
+        echo "  = escrow.fee_config already rate=$FEE_RATE_BPS collector=$FEE_COLLECTOR"
     fi
+
+    # Issue #1285: seed explicit governance voter weights and verify reachable quorum before handoff.
+    total_seeded_weight=0
+    IFS=',' read -ra voter_entries <<< "$GOV_VOTERS"
+    for entry in "${voter_entries[@]}"; do
+        [[ -n "$entry" ]] || continue
+        v_addr="${entry%%:*}"
+        v_weight="${entry##*:}"
+        if [[ -z "$v_addr" || ! "$v_weight" =~ ^[0-9]+$ || "$v_weight" -le 0 ]]; then
+            echo "Error: invalid GOV_VOTERS entry '$entry' (expected address:positive_weight)" >&2
+            exit 1
+        fi
+        total_seeded_weight=$((total_seeded_weight + v_weight))
+        wire "governance.voter[$v_addr]" \
+            "$(invoke_read "$GOVERNANCE" get_voter_weight --voter "$v_addr" || true)" "$v_weight" \
+            invoke "$GOVERNANCE" set_voter_weight --admin_caller "$ADMIN" --voter "$v_addr" --weight "$v_weight"
+    done
+    if (( total_seeded_weight < GOV_QUORUM_WEIGHT )); then
+        echo "Error: total configured voter weight ($total_seeded_weight) is below GOV_QUORUM_WEIGHT ($GOV_QUORUM_WEIGHT)" >&2
+        exit 1
+    fi
+
+    # Issue #1287: verify production_escrow.registry from chain state instead of local manifest.
+    wire "production_escrow.registry" \
+        "$(invoke_read "$PROD_ESCROW" get_registry_contract || true)" "$REGISTRY" \
+        invoke "$PROD_ESCROW" set_registry_contract --admin_caller "$ADMIN" --registry "$REGISTRY"
+
+    # Issue #1284: configure guardian/attester before governance handoff.
+    GUARDIAN="${GUARDIAN:-}"
+    ATTESTER="${ATTESTER:-}"
+    if [[ -z "$GUARDIAN" || -z "$ATTESTER" ]]; then
+        echo "Error: GUARDIAN and ATTESTER are required for deployment readiness" >&2
+        exit 1
+    fi
+    wire "escrow.guardian" \
+        "$(invoke_read "$ESCROW" get_guardian || true)" "$GUARDIAN" \
+        invoke "$ESCROW" set_guardian --caller "$ADMIN" --guardian "$GUARDIAN"
+    wire "production_escrow.guardian" \
+        "$(invoke_read "$PROD_ESCROW" get_guardian || true)" "$GUARDIAN" \
+        invoke "$PROD_ESCROW" set_guardian --caller "$ADMIN" --guardian "$GUARDIAN"
+    wire "registry.guardian" \
+        "$(invoke_read "$REGISTRY" get_guardian || true)" "$GUARDIAN" \
+        invoke "$REGISTRY" set_guardian --caller "$ADMIN" --guardian "$GUARDIAN"
+    wire "investment_basket.guardian" \
+        "$(invoke_read "$BASKET" get_guardian || true)" "$GUARDIAN" \
+        invoke "$BASKET" set_guardian --caller "$ADMIN" --guardian "$GUARDIAN"
+    wire "production_escrow.attester" \
+        "$(invoke_read "$PROD_ESCROW" get_attester || true)" "$ATTESTER" \
+        invoke "$PROD_ESCROW" set_attester --admin_caller "$ADMIN" --attester "$ATTESTER"
 
     echo "[wire] governance wiring (last — locks the other setters)..."
     wire "escrow.governance" \
@@ -449,11 +550,63 @@ check() {  # check <label> <actual> <expected>
     fi
 }
 
+check "manifest.network" "$(m_get '.network')" "$NETWORK"
+if grep -qE '"S[A-Z2-7]{55}"|signed_xdr|secret_key|private_key' "$MANIFEST_FILE"; then
+    echo "  FAIL manifest.secrets: committed manifest must never contain secret keys or signed XDR" >&2
+    FAILURES=$((FAILURES + 1))
+else
+    echo "  ok   manifest.secrets = clean"
+fi
+
+for c in "${CONTRACTS[@]}"; do
+    c_id="$(m_get ".contracts.\"$c\".id")"
+    c_wasm="$(m_get ".contracts.\"$c\".wasm")"
+    c_hash="$(m_get ".contracts.\"$c\".wasm_hash")"
+    c_salt="$(m_get ".contracts.\"$c\".salt")"
+    expected_salt="$(printf 'agrocylo:%s:%s' "$NETWORK" "$c" | sha256sum | cut -c1-64)"
+
+    if [[ "$c_id" =~ ^C[A-Z2-7]{55}$ ]]; then
+        echo "  ok   manifest.contracts.$c.id = $c_id"
+    else
+        echo "  FAIL manifest.contracts.$c.id: invalid contract strkey '$c_id'" >&2
+        FAILURES=$((FAILURES + 1))
+    fi
+    check "manifest.contracts.$c.wasm" "$c_wasm" "${WASM[$c]}"
+    if [[ "$c_hash" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "  ok   manifest.contracts.$c.wasm_hash = $c_hash"
+    else
+        echo "  FAIL manifest.contracts.$c.wasm_hash: expected 64-char sha256 hex, got '$c_hash'" >&2
+        FAILURES=$((FAILURES + 1))
+    fi
+    check "manifest.contracts.$c.salt" "$c_salt" "$expected_salt"
+done
+
+check "manifest.wiring.escrow.registry"              "$(m_get '.wiring."escrow.registry"')"              "$REGISTRY"
+check "manifest.wiring.escrow.governance"            "$(m_get '.wiring."escrow.governance"')"            "$GOVERNANCE"
+check "manifest.wiring.production_escrow.registry"   "$(m_get '.wiring."production_escrow.registry"')"   "$REGISTRY"
+check "manifest.wiring.production_escrow.governance" "$(m_get '.wiring."production_escrow.governance"')" "$GOVERNANCE"
+check "manifest.wiring.registry.governance"          "$(m_get '.wiring."registry.governance"')"          "$GOVERNANCE"
+check "manifest.wiring.investment_basket.governance" "$(m_get '.wiring."investment_basket.governance"')" "$GOVERNANCE"
+
 check "escrow.registry_contract"      "$(invoke_read "$ESCROW" get_registry_contract || true)"    "$REGISTRY"
+if [[ -n "${PATH_PAYMENT_ROUTER:-}" ]]; then
+    check "escrow.path_payment_router" "$(invoke_read "$ESCROW" get_path_payment_router || true)" "$PATH_PAYMENT_ROUTER"
+fi
 check "escrow.governance_contract"     "$(invoke_read "$ESCROW" get_governance_contract || true)"  "$GOVERNANCE"
+check "production_escrow.registry_contract" "$(invoke_read "$PROD_ESCROW" get_registry_contract || true)" "$REGISTRY"
+check "escrow.fee_rate_bps"            "$(invoke_read "$ESCROW" get_fee_rate_bps || true)"         "$FEE_RATE_BPS"
+check "escrow.fee_collector"           "$(invoke_read "$ESCROW" get_fee_collector || true)"        "$FEE_COLLECTOR"
 check "production_escrow.governance"   "$(invoke_read "$PROD_ESCROW" get_governance_contract || true)" "$GOVERNANCE"
 check "registry.governance_contract"   "$(invoke_read "$REGISTRY" get_governance_contract || true)" "$GOVERNANCE"
 check "investment_basket.governance"   "$(invoke_read "$BASKET" get_governance_contract || true)"  "$GOVERNANCE"
+check "governance.quorum_weight"       "$(invoke_read "$GOVERNANCE" get_quorum_weight || true)"    "$GOV_QUORUM_WEIGHT"
+gov_total_weight="$(invoke_read "$GOVERNANCE" get_total_weight || echo 0)"
+if [[ "$gov_total_weight" =~ ^[0-9]+$ ]] && (( gov_total_weight >= GOV_QUORUM_WEIGHT )); then
+    echo "  ok   governance.total_weight = $gov_total_weight (>= quorum $GOV_QUORUM_WEIGHT)"
+else
+    echo "  FAIL governance.total_weight ($gov_total_weight) < quorum ($GOV_QUORUM_WEIGHT)" >&2
+    FAILURES=$((FAILURES + 1))
+fi
 
 # ── Issue #843 admin/guardian readback — assert the expected admin owns every
 # newly-deployed contract before any funds move. Registry now exposes get_admin
@@ -466,13 +619,21 @@ check "registry.get_admin"             "$(invoke_read "$REGISTRY" get_admin || t
 check "investment_basket.get_admin"    "$(invoke_read "$BASKET" get_admin || true)" "$ADMIN"
 
 GUARDIAN="${GUARDIAN:-}"
-if [[ -n "$GUARDIAN" ]]; then
+ATTESTER="${ATTESTER:-}"
+if [[ -z "$GUARDIAN" ]]; then
+    echo "  FAIL guardian: GUARDIAN is required for mainnet readiness" >&2
+    FAILURES=$((FAILURES + 1))
+else
     check "escrow.get_guardian"        "$(invoke_read "$ESCROW" get_guardian || true)" "$GUARDIAN"
     check "production_escrow.get_guardian" "$(invoke_read "$PROD_ESCROW" get_guardian || true)" "$GUARDIAN"
     check "registry.get_guardian"      "$(invoke_read "$REGISTRY" get_guardian || true)" "$GUARDIAN"
     check "investment_basket.get_guardian" "$(invoke_read "$BASKET" get_guardian || true)" "$GUARDIAN"
+fi
+if [[ -z "$ATTESTER" ]]; then
+    echo "  FAIL attester: ATTESTER is required for mainnet readiness" >&2
+    FAILURES=$((FAILURES + 1))
 else
-    echo "  ok   (GUARDIAN unset — skipping get_guardian readback)"
+    check "production_escrow.get_attester" "$(invoke_read "$PROD_ESCROW" get_attester || true)" "$ATTESTER"
 fi
 
 # registry.get_contract_refs returns {escrow, production, ...}; assert both links

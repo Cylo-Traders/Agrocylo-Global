@@ -55,6 +55,9 @@ pub enum EscrowError {
     ContractPaused = 40,
     AlreadyPaused = 41,
     NotPaused = 42,
+    /// Issue #1245: `set_arbitrators` must reject duplicate addresses so a
+    /// single stored vote cannot be counted more than once toward quorum.
+    DuplicateArbitrator = 43,
 }
 
 #[contracttype]
@@ -166,6 +169,20 @@ pub struct Dispute {
     pub resolved: bool,
 }
 
+/// Persistent cursor for resumable, bounded legacy order-index migration
+/// (Issues #1634, #1635).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrderMigrationState {
+    /// Length of the legacy `BuyerOrders`/`FarmerOrders` vector (`L`).
+    pub legacy_len: u64,
+    /// Remaining pre-migration new-path entries (`0..shift_remaining`) that
+    /// must be shifted up by `legacy_len` before legacy entries are written.
+    pub shift_remaining: u64,
+    /// Next legacy entry index (`0..legacy_len`) to copy into `OrderAt`.
+    pub copy_cursor: u64,
+}
+
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
@@ -213,6 +230,20 @@ pub enum DataKey {
     Guardian,
     /// Whether the contract is currently paused (Issue #757).
     Paused,
+    /// Issue #1573: bounded paged order index for a buyer.
+    /// `BuyerOrderCount(buyer)` → u64 total; `BuyerOrderAt(buyer, idx)` → order_id.
+    BuyerOrderCount(Address),
+    BuyerOrderAt(Address, u64),
+    /// Issue #1573: bounded paged order index for a farmer.
+    /// `FarmerOrderCount(farmer)` → u64 total; `FarmerOrderAt(farmer, idx)` → order_id.
+    FarmerOrderCount(Address),
+    FarmerOrderAt(Address, u64),
+    /// Issue #1573: completion marker for legacy-vector migration per account.
+    BuyerOrderMigrationDone(Address),
+    FarmerOrderMigrationDone(Address),
+    /// Issue #1635: continuation cursor for bounded, resumable legacy-vector migration.
+    BuyerOrderMigrationCursor(Address),
+    FarmerOrderMigrationCursor(Address),
 }
 
 /// Current on-chain storage layout version (Issue #757). Bump when a stored
@@ -258,6 +289,207 @@ const CANCEL_WINDOW_SECONDS: u64 = 30 * 60;
 const TTL_THRESHOLD: u32 = 1000;
 const TTL_EXTEND_TO: u32 = 100_000;
 
+/// Maximum number of index entries migrated (shifted or copied) per
+/// `migrate_order_indexes` invocation (Issue #1635).
+pub const MAX_MIGRATION_BATCH: u32 = 50;
+
+fn bump_instance(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+fn extend_persistent_ttl(env: &Env, key: &DataKey) {
+    env.storage()
+        .persistent()
+        .extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+fn extend_persistent_ttl_if_exists(env: &Env, key: &DataKey) {
+    if env.storage().persistent().has(key) {
+        extend_persistent_ttl(env, key);
+    }
+}
+
+fn read_persistent_and_extend<T>(env: &Env, key: &DataKey) -> Option<T>
+where
+    T: soroban_sdk::TryFromVal<Env, soroban_sdk::Val>,
+{
+    let val = env.storage().persistent().get::<_, T>(key);
+    if val.is_some() {
+        extend_persistent_ttl(env, key);
+    }
+    val
+}
+
+fn write_persistent_and_extend<T>(env: &Env, key: &DataKey, val: &T)
+where
+    T: soroban_sdk::IntoVal<Env, soroban_sdk::Val>,
+{
+    env.storage().persistent().set(key, val);
+    extend_persistent_ttl(env, key);
+}
+
+fn order_index_keys(account: &Address, is_buyer: bool) -> (DataKey, DataKey, DataKey, DataKey) {
+    if is_buyer {
+        (
+            DataKey::BuyerOrders(account.clone()),
+            DataKey::BuyerOrderCount(account.clone()),
+            DataKey::BuyerOrderMigrationCursor(account.clone()),
+            DataKey::BuyerOrderMigrationDone(account.clone()),
+        )
+    } else {
+        (
+            DataKey::FarmerOrders(account.clone()),
+            DataKey::FarmerOrderCount(account.clone()),
+            DataKey::FarmerOrderMigrationCursor(account.clone()),
+            DataKey::FarmerOrderMigrationDone(account.clone()),
+        )
+    }
+}
+
+fn order_at_key(account: &Address, is_buyer: bool, idx: u64) -> DataKey {
+    if is_buyer {
+        DataKey::BuyerOrderAt(account.clone(), idx)
+    } else {
+        DataKey::FarmerOrderAt(account.clone(), idx)
+    }
+}
+
+fn append_indexed_order(env: &Env, account: &Address, is_buyer: bool, order_id: u64) {
+    let (vec_key, count_key, cursor_key, done_key) = order_index_keys(account, is_buyer);
+    let idx: u64 = read_persistent_and_extend(env, &count_key).unwrap_or(0);
+    let entry_key = order_at_key(account, is_buyer, idx);
+    write_persistent_and_extend(env, &entry_key, &order_id);
+    write_persistent_and_extend(env, &count_key, &(idx + 1));
+
+    // Issue #1634: keep migration metadata and any unmigrated legacy vector
+    // alive in lockstep with newly recorded index entries so count/cursor/
+    // completion state cannot expire independently.
+    extend_persistent_ttl_if_exists(env, &done_key);
+    extend_persistent_ttl_if_exists(env, &cursor_key);
+    extend_persistent_ttl_if_exists(env, &vec_key);
+}
+
+fn read_all_orders(env: &Env, account: &Address, is_buyer: bool) -> Vec<u64> {
+    bump_instance(env);
+    let (vec_key, count_key, cursor_key, done_key) = order_index_keys(account, is_buyer);
+    let done: bool = read_persistent_and_extend(env, &done_key).unwrap_or(false);
+    let cursor: Option<OrderMigrationState> = read_persistent_and_extend(env, &cursor_key);
+    let count: u64 = read_persistent_and_extend(env, &count_key).unwrap_or(0);
+    let mut result = Vec::new(env);
+
+    if let Some(state) = cursor {
+        if let Some(legacy_vec) = read_persistent_and_extend::<Vec<u64>>(env, &vec_key) {
+            for order_id in legacy_vec.iter() {
+                result.push_back(order_id);
+            }
+        }
+        for i in 0..state.shift_remaining {
+            if let Some(order_id) =
+                read_persistent_and_extend::<u64>(env, &order_at_key(account, is_buyer, i))
+            {
+                result.push_back(order_id);
+            }
+        }
+        let tail_start = state.legacy_len.saturating_add(state.shift_remaining);
+        for i in tail_start..count {
+            if let Some(order_id) =
+                read_persistent_and_extend::<u64>(env, &order_at_key(account, is_buyer, i))
+            {
+                result.push_back(order_id);
+            }
+        }
+        return result;
+    }
+
+    if !done {
+        if let Some(legacy_vec) = read_persistent_and_extend::<Vec<u64>>(env, &vec_key) {
+            for order_id in legacy_vec.iter() {
+                result.push_back(order_id);
+            }
+        }
+    }
+
+    for i in 0..count {
+        if let Some(order_id) =
+            read_persistent_and_extend::<u64>(env, &order_at_key(account, is_buyer, i))
+        {
+            result.push_back(order_id);
+        }
+    }
+
+    result
+}
+
+fn read_orders_page(
+    env: &Env,
+    account: &Address,
+    is_buyer: bool,
+    start: u64,
+    limit: u32,
+) -> Result<Vec<u64>, EscrowError> {
+    const MAX_PAGE_SIZE: u32 = 50;
+    if limit > MAX_PAGE_SIZE {
+        return Err(EscrowError::AmountMustBePositive);
+    }
+    bump_instance(env);
+    let (vec_key, count_key, cursor_key, done_key) = order_index_keys(account, is_buyer);
+    let _done: Option<bool> = read_persistent_and_extend(env, &done_key);
+    let cursor: Option<OrderMigrationState> = read_persistent_and_extend(env, &cursor_key);
+    let count: u64 = read_persistent_and_extend(env, &count_key).unwrap_or(0);
+    let mut result = Vec::new(env);
+    let end = start.saturating_add(limit as u64).min(count);
+
+    if let Some(state) = cursor {
+        let needs_legacy = start < state.legacy_len && end > state.copy_cursor;
+        let legacy_vec: Option<Vec<u64>> = if needs_legacy {
+            read_persistent_and_extend(env, &vec_key)
+        } else {
+            extend_persistent_ttl_if_exists(env, &vec_key);
+            None
+        };
+        let unshifted_end = state.legacy_len.saturating_add(state.shift_remaining);
+        for k in start..end {
+            if k < state.copy_cursor {
+                if let Some(order_id) =
+                    read_persistent_and_extend::<u64>(env, &order_at_key(account, is_buyer, k))
+                {
+                    result.push_back(order_id);
+                }
+            } else if k < state.legacy_len {
+                if let Some(ref legacy) = legacy_vec {
+                    if let Some(order_id) = legacy.get(k as u32) {
+                        result.push_back(order_id);
+                    }
+                }
+            } else if k < unshifted_end {
+                let src_idx = k - state.legacy_len;
+                if let Some(order_id) = read_persistent_and_extend::<u64>(
+                    env,
+                    &order_at_key(account, is_buyer, src_idx),
+                ) {
+                    result.push_back(order_id);
+                }
+            } else if let Some(order_id) =
+                read_persistent_and_extend::<u64>(env, &order_at_key(account, is_buyer, k))
+            {
+                result.push_back(order_id);
+            }
+        }
+        return Ok(result);
+    }
+
+    for i in start..end {
+        if let Some(order_id) =
+            read_persistent_and_extend::<u64>(env, &order_at_key(account, is_buyer, i))
+        {
+            result.push_back(order_id);
+        }
+    }
+    Ok(result)
+}
+
 /// Fee rate used before `set_fee_config` has ever been called, matching the
 /// previously-hardcoded 3% fee in `create_order`.
 const DEFAULT_FEE_RATE_BPS: u32 = 300;
@@ -282,13 +514,13 @@ fn record_new_order(
     net_amount: i128,
     gross_amount: i128,
 ) -> u64 {
+    bump_instance(env);
     let instance_storage = env.storage().instance();
     let order_id: u64 = instance_storage.get(&DataKey::OrderCount).unwrap_or(0u64) + 1;
     instance_storage.set(&DataKey::OrderCount, &order_id);
 
     let timestamp = env.ledger().timestamp();
 
-    let persistent_storage = env.storage().persistent();
     let order_key = DataKey::Order(order_id);
     let order = Order {
         buyer: buyer.clone(),
@@ -305,22 +537,13 @@ fn record_new_order(
         (order_id, buyer.clone(), farmer.clone(), gross_amount, token),
     );
 
-    persistent_storage.set(&order_key, &order);
-    persistent_storage.extend_ttl(&order_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    write_persistent_and_extend(env, &order_key, &order);
 
-    let buyer_key = DataKey::BuyerOrders(buyer.clone());
-    let mut buyer_orders: Vec<u64> = persistent_storage
-        .get(&buyer_key)
-        .unwrap_or_else(|| Vec::new(env));
-    buyer_orders.push_back(order_id);
-    persistent_storage.set(&buyer_key, &buyer_orders);
-
-    let farmer_key = DataKey::FarmerOrders(farmer);
-    let mut farmer_orders: Vec<u64> = persistent_storage
-        .get(&farmer_key)
-        .unwrap_or_else(|| Vec::new(env));
-    farmer_orders.push_back(order_id);
-    persistent_storage.set(&farmer_key, &farmer_orders);
+    // Issue #1573 / #1634: use bounded indexed storage (O(1) per write) and
+    // extend TTL for both entries and count/migration metadata so they cannot
+    // expire independently.
+    append_indexed_order(env, &buyer, true, order_id);
+    append_indexed_order(env, &farmer, false, order_id);
 
     order_id
 }
@@ -636,6 +859,7 @@ impl EscrowContract {
         if supported_tokens.len() < 2 {
             return Err(EscrowError::MustSupportTwoTokens);
         }
+        bump_instance(&env);
         storage.set(&DataKey::Admin, &admin);
         storage.set(&DataKey::SupportedTokens, &supported_tokens);
         env.storage()
@@ -1604,6 +1828,8 @@ impl EscrowContract {
         order_id: u64,
         resolution: DisputeResolution,
     ) -> Result<(), EscrowError> {
+        // Emergency pause freezes all fund movement, dispute resolution included.
+        require_not_paused(&env)?;
         admin_caller.require_auth();
         let stored_admin = read_admin(&env)?;
         if admin_caller != stored_admin {
@@ -1721,6 +1947,8 @@ impl EscrowContract {
         order_id: u64,
         resolution: DisputeResolution,
     ) -> Result<(), EscrowError> {
+        // Emergency pause freezes all fund movement, dispute resolution included.
+        require_not_paused(&env)?;
         admin.require_auth();
 
         let stored_admin = read_admin(&env)?;
@@ -1761,6 +1989,16 @@ impl EscrowContract {
         if quorum == 0 || quorum > arbitrators.len() {
             return Err(EscrowError::InvalidSplitRatio);
         }
+        // Issue #1245: unique arbitrator addresses only. Because quorum is
+        // tallied by iterating the configured vector, a repeated address would
+        // otherwise let one stored vote count multiple times.
+        for i in 0..arbitrators.len() {
+            for j in (i + 1)..arbitrators.len() {
+                if arbitrators.get(i) == arbitrators.get(j) {
+                    return Err(EscrowError::DuplicateArbitrator);
+                }
+            }
+        }
         env.storage()
             .instance()
             .set(&DataKey::Arbitrators, &arbitrators);
@@ -1785,6 +2023,8 @@ impl EscrowContract {
         order_id: u64,
         resolution: DisputeResolution,
     ) -> Result<(), EscrowError> {
+        // Emergency pause freezes all fund movement, dispute resolution included.
+        require_not_paused(&env)?;
         arbitrator.require_auth();
 
         let arbitrators: Vec<Address> = env
@@ -1803,6 +2043,9 @@ impl EscrowContract {
             return Err(EscrowError::OrderNotDisputed);
         }
 
+        // Issue #1245: a vote is immutable once cast. Re-voting — whether to
+        // change one's mind or replay an earlier vote — is rejected; the
+        // recorded resolution is the one that counts toward quorum.
         let vote_key = DataKey::ArbitratorVote(order_id, arbitrator.clone());
         if env.storage().persistent().has(&vote_key) {
             return Err(EscrowError::AlreadyVoted);
@@ -1810,19 +2053,25 @@ impl EscrowContract {
 
         env.storage().persistent().set(&vote_key, &resolution);
 
+        // Issue #1245: tally only votes that match *this* proposed resolution.
+        // Conflicting votes therefore cannot combine to satisfy quorum and the
+        // outcome is independent of vote ordering. Each unique arbitrator
+        // contributes at most one vote (enforced by unique configuration).
         let quorum: u32 = env.storage().instance().get(&DataKey::Quorum).unwrap_or(0);
-        let mut yes_votes: u32 = 0;
+        let mut matching_votes: u32 = 0;
         for a in arbitrators.iter() {
-            if env
+            if let Some(vote) = env
                 .storage()
                 .persistent()
-                .has(&DataKey::ArbitratorVote(order_id, a))
+                .get::<_, DisputeResolution>(&DataKey::ArbitratorVote(order_id, a))
             {
-                yes_votes += 1;
+                if vote == resolution {
+                    matching_votes += 1;
+                }
             }
         }
 
-        if yes_votes >= quorum {
+        if matching_votes >= quorum {
             resolve_escrow_dispute_internal(&env, order_id, resolution)?;
         }
 
@@ -1908,18 +2157,190 @@ impl EscrowContract {
         env.storage().instance().get(&DataKey::GovernanceContract)
     }
 
-    pub fn get_orders_by_buyer(env: Env, buyer: Address) -> Vec<u64> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::BuyerOrders(buyer))
-            .unwrap_or_else(|| Vec::new(&env))
+    /// Issue #1287: read-only getter for verifying on-chain path payment router wiring.
+    pub fn get_path_payment_router(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PathPaymentRouter)
     }
 
+    /// Returns all order IDs for `buyer` across both legacy unmigrated history
+    /// and bounded indexed writes, in chronological order (Issue #1633).
+    /// Prefer `get_orders_by_buyer_page` for accounts with large histories.
+    pub fn get_orders_by_buyer(env: Env, buyer: Address) -> Vec<u64> {
+        read_all_orders(&env, &buyer, true)
+    }
+
+    /// Issue #1573 / #1634: bounded, paged view of a buyer's order history.
+    ///
+    /// Returns at most `limit` order IDs starting at index `start` from the
+    /// indexed store (and reflects consistent order mid-migration). `limit` is
+    /// capped at `MAX_PAGE_SIZE` (50); a larger value returns an error.
+    /// `start >= BuyerOrderCount` returns an empty page.
+    pub fn get_orders_by_buyer_page(
+        env: Env,
+        buyer: Address,
+        start: u64,
+        limit: u32,
+    ) -> Result<Vec<u64>, EscrowError> {
+        read_orders_page(&env, &buyer, true, start, limit)
+    }
+
+    /// Returns all order IDs for `farmer` across both legacy unmigrated history
+    /// and bounded indexed writes, in chronological order (Issue #1633).
+    /// Prefer `get_orders_by_farmer_page` for accounts with large histories.
     pub fn get_orders_by_farmer(env: Env, farmer: Address) -> Vec<u64> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::FarmerOrders(farmer))
-            .unwrap_or_else(|| Vec::new(&env))
+        read_all_orders(&env, &farmer, false)
+    }
+
+    /// Issue #1573 / #1634: bounded, paged view of a farmer's order history.
+    ///
+    /// Identical pagination semantics to `get_orders_by_buyer_page`.
+    pub fn get_orders_by_farmer_page(
+        env: Env,
+        farmer: Address,
+        start: u64,
+        limit: u32,
+    ) -> Result<Vec<u64>, EscrowError> {
+        read_orders_page(&env, &farmer, false, start, limit)
+    }
+
+    /// Issue #1573 / #1634 / #1635: migrate a single account's legacy
+    /// `BuyerOrders` or `FarmerOrders` unbounded vector into bounded indexed
+    /// keys in resumable, bounded batches.
+    ///
+    /// - `is_buyer`: `true` migrates `BuyerOrders(account)`; `false` migrates
+    ///   `FarmerOrders(account)`.
+    /// - `limit`: maximum number of index operations (shifts + copies) to run
+    ///   in this call, clamped to `MAX_MIGRATION_BATCH` (50). Returns an error
+    ///   if `limit == 0`.
+    /// - Returns the number of entries processed in this call (`0` once
+    ///   migration is complete; callers loop until `0` is returned).
+    ///
+    /// On the first batch, `BuyerOrderCount`/`FarmerOrderCount` is immediately
+    /// bumped to `legacy_len + pre_migration_new_count` so any interleaved
+    /// `record_new_order` calls append past the migration window without gaps
+    /// or duplicate indexes. All touched index entries, counters, cursors, and
+    /// completion markers have their TTL extended via the contract TTL policy.
+    pub fn migrate_order_indexes(
+        env: Env,
+        caller: Address,
+        account: Address,
+        is_buyer: bool,
+        limit: u32,
+    ) -> Result<u64, EscrowError> {
+        caller.require_auth();
+        require_governed_caller(&env, &caller)?;
+        bump_instance(&env);
+
+        if limit == 0 {
+            return Err(EscrowError::AmountMustBePositive);
+        }
+        let batch_budget = limit.min(MAX_MIGRATION_BATCH) as u64;
+
+        let (vec_key, count_key, cursor_key, done_key) = order_index_keys(&account, is_buyer);
+
+        // Idempotency: skip if already migrated, refreshing metadata TTLs.
+        if read_persistent_and_extend::<bool>(&env, &done_key).unwrap_or(false) {
+            extend_persistent_ttl_if_exists(&env, &count_key);
+            return Ok(0);
+        }
+
+        let existing_cursor: Option<OrderMigrationState> =
+            read_persistent_and_extend(&env, &cursor_key);
+
+        let mut legacy_vec: Option<Vec<u64>> = None;
+        let mut state = match existing_cursor {
+            Some(s) => {
+                extend_persistent_ttl_if_exists(&env, &count_key);
+                s
+            }
+            None => {
+                let loaded: Vec<u64> =
+                    read_persistent_and_extend(&env, &vec_key).unwrap_or_else(|| Vec::new(&env));
+                let legacy_len = loaded.len() as u64;
+                if legacy_len == 0 {
+                    write_persistent_and_extend(&env, &done_key, &true);
+                    extend_persistent_ttl_if_exists(&env, &count_key);
+                    return Ok(0);
+                }
+                let pre_migration_new_count: u64 =
+                    read_persistent_and_extend(&env, &count_key).unwrap_or(0);
+                let reserved_count = legacy_len
+                    .checked_add(pre_migration_new_count)
+                    .ok_or(EscrowError::ArithmeticError)?;
+                write_persistent_and_extend(&env, &count_key, &reserved_count);
+                legacy_vec = Some(loaded);
+
+                OrderMigrationState {
+                    legacy_len,
+                    shift_remaining: pre_migration_new_count,
+                    copy_cursor: 0,
+                }
+            }
+        };
+
+        let mut processed: u64 = 0;
+
+        // Phase 1: shift pre-migration new-path entries up by `legacy_len` in
+        // reverse order so overlapping source/destination indices are never
+        // clobbered.
+        while state.shift_remaining > 0 && processed < batch_budget {
+            let src_idx = state.shift_remaining - 1;
+            let dst_idx = src_idx
+                .checked_add(state.legacy_len)
+                .ok_or(EscrowError::ArithmeticError)?;
+            let order_id: u64 =
+                read_persistent_and_extend(&env, &order_at_key(&account, is_buyer, src_idx))
+                    .unwrap_or(0);
+            write_persistent_and_extend(
+                &env,
+                &order_at_key(&account, is_buyer, dst_idx),
+                &order_id,
+            );
+            state.shift_remaining = src_idx;
+            processed += 1;
+        }
+
+        // Phase 2: copy legacy entries into `0..legacy_len`. Load `legacy_vec`
+        // lazily only when Phase 2 will execute in this batch.
+        if state.shift_remaining == 0
+            && state.copy_cursor < state.legacy_len
+            && processed < batch_budget
+        {
+            let loaded = match legacy_vec {
+                Some(v) => v,
+                None => {
+                    read_persistent_and_extend(&env, &vec_key).unwrap_or_else(|| Vec::new(&env))
+                }
+            };
+            while state.copy_cursor < state.legacy_len && processed < batch_budget {
+                let idx = state.copy_cursor;
+                let order_id = loaded.get(idx as u32).unwrap_or(0);
+                write_persistent_and_extend(
+                    &env,
+                    &order_at_key(&account, is_buyer, idx),
+                    &order_id,
+                );
+                state.copy_cursor = idx + 1;
+                processed += 1;
+            }
+        }
+
+        if state.shift_remaining == 0 && state.copy_cursor >= state.legacy_len {
+            env.storage().persistent().remove(&cursor_key);
+            env.storage().persistent().remove(&vec_key);
+            write_persistent_and_extend(&env, &done_key, &true);
+            let total: u64 = read_persistent_and_extend(&env, &count_key).unwrap_or(0);
+            env.events().publish(
+                (symbol_short!("order"), symbol_short!("idx_mig")),
+                (account, is_buyer, state.legacy_len, total),
+            );
+        } else {
+            write_persistent_and_extend(&env, &cursor_key, &state);
+            extend_persistent_ttl_if_exists(&env, &count_key);
+            extend_persistent_ttl_if_exists(&env, &vec_key);
+        }
+
+        Ok(processed)
     }
 
     pub fn get_order_details(env: Env, order_id: u64) -> Result<Order, EscrowError> {

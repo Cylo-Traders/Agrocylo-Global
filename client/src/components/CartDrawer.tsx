@@ -34,15 +34,21 @@ import { useCart } from "@/context/CartContext";
 import type { CartGroup } from "@/types/cart";
 import { useWallet } from "@/hooks/useWallet";
 import {
-  createOrderWithOrderId,
+  buildCreateOrderTransaction,
   approveToken,
 } from "@/services/stellar/contractService";
+import { resolveIndexedOrderId } from "@/services/orderService";
+import {
+  revalidateCartStock,
+  type StockRevalidationIssue,
+} from "@/services/productService";
 import {
   getNetworkConfig,
   isContractConfigured,
   requireTokenContractId,
 } from "@/services/stellar/networkConfig";
 import { formatTruncatedAddress } from "@/lib/helpers/format-address";
+import { deliveryDeadlineSchema, toDatetimeLocalMin } from "@/lib/validation";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import {
@@ -52,7 +58,7 @@ import {
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-type OrderSuccess = { orderId: string; farmerWallet: string; currency: string; groupKey: string; txHash: string };
+type OrderSuccess = { orderId: string | null; farmerWallet: string; currency: string; groupKey: string; txHash: string };
 type OrderFailure = { farmerWallet: string; currency: string; groupKey: string; error: string };
 type GroupStatus = "pending" | "success" | "error";
 type CleanupFailure = { farmerWallet: string; error: string; itemIds: string[] };
@@ -85,11 +91,15 @@ export default function CartDrawer() {
 
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [deliveryDeadline, setDeliveryDeadline] = useState<string>("");
+  const [deadlineError, setDeadlineError] = useState<string | undefined>(
+    undefined,
+  );
   const [running, setRunning] = useState(false);
   const [successOrders, setSuccessOrders] = useState<OrderSuccess[]>([]);
   const [failedOrders, setFailedOrders] = useState<OrderFailure[]>([]);
   const [cleanupFailures, setCleanupFailures] = useState<CleanupFailure[]>([]);
   const [progressMessage, setProgressMessage] = useState<string>("");
+  const [stockIssues, setStockIssues] = useState<StockRevalidationIssue[]>([]);
   const [groupProgress, setGroupProgress] = useState<
     Record<string, GroupStatus>
   >({});
@@ -108,6 +118,19 @@ export default function CartDrawer() {
     return { gross, fee, net };
   }, [cart.groups]);
 
+  // Per-currency subtotal/fee/net breakdown for the review and confirm steps.
+  const totalsPerCurrency = useMemo(() => {
+    const byCurrency = new Map<string, bigint>();
+    for (const g of cart.groups) {
+      const prev = byCurrency.get(g.currency) ?? BigInt(0);
+      byCurrency.set(g.currency, prev + (BigInt(g.subtotal) || BigInt(0)));
+    }
+    return Array.from(byCurrency.entries()).map(([currency, gross]) => {
+      const fee = feeFromGrossStroops(gross);
+      return { currency, gross, fee, net: gross - fee };
+    });
+  }, [cart.groups]);
+
   const closeAndReset = useCallback(() => {
     if (running) return;
     setStep(1);
@@ -116,6 +139,7 @@ export default function CartDrawer() {
     setFailedOrders([]);
     setCleanupFailures([]);
     setProgressMessage("");
+    setStockIssues([]);
     setGroupProgress({});
     checkoutGroupsRef.current = null;
     setDrawerOpen(false);
@@ -138,26 +162,41 @@ export default function CartDrawer() {
     [running, closeAndReset, setDrawerOpen],
   );
 
+  const retryResolveOrder = useCallback(async (txHash: string) => {
+    try {
+      const orderId = await resolveIndexedOrderId(txHash);
+      if (orderId) {
+        setSuccessOrders((prev) =>
+          prev.map((order) =>
+            order.txHash === txHash ? { ...order, orderId } : order,
+          ),
+        );
+      } else {
+        toast.message("Order is not indexed on chain yet. Please check again shortly.");
+      }
+    } catch {
+      toast.error("Could not check order status. Please try again.");
+    }
+  }, []);
+
   const retryCleanup = useCallback(async () => {
     if (cleanupFailures.length === 0) return;
     const pending = [...cleanupFailures];
-    setCleanupFailures([]);
+    const remainingFailures: CleanupFailure[] = [];
     for (const entry of pending) {
       try {
         await Promise.all(entry.itemIds.map((id) => removeCartItem(id)));
       } catch (err) {
-        setCleanupFailures((prev) => [
-          ...prev,
-          {
-            farmerWallet: entry.farmerWallet,
-            error: err instanceof Error ? err.message : "Failed to clear cart items.",
-            itemIds: entry.itemIds,
-          },
-        ]);
+        remainingFailures.push({
+          farmerWallet: entry.farmerWallet,
+          error: err instanceof Error ? err.message : "Failed to clear cart items.",
+          itemIds: entry.itemIds,
+        });
       }
     }
+    setCleanupFailures(remainingFailures);
     await refreshCart();
-    if (cleanupFailures.length === 0) {
+    if (remainingFailures.length === 0) {
       toast.success("Cart cleanup completed.");
     }
   }, [cleanupFailures, removeCartItem, refreshCart]);
@@ -176,11 +215,19 @@ export default function CartDrawer() {
       toast.error("Cart updates are still pending. Please wait a moment and try again.");
       return;
     }
-    const deadline = deliveryDeadline?.trim();
-    if (!deadline) {
-      toast.error("Please select a delivery deadline.");
+    const deadlineResult = deliveryDeadlineSchema.safeParse(
+      deliveryDeadline?.trim() ?? "",
+    );
+    if (!deadlineResult.success) {
+      const msg =
+        deadlineResult.error.issues[0]?.message ??
+        "Please select a valid future delivery deadline.";
+      setDeadlineError(msg);
+      toast.error(msg);
       return;
     }
+    setDeadlineError(undefined);
+    const deadline = deadlineResult.data;
 
     const opId = ++operationIdRef.current;
     checkoutGroupsRef.current = groups;
@@ -188,6 +235,7 @@ export default function CartDrawer() {
     setSuccessOrders([]);
     setFailedOrders([]);
     setCleanupFailures([]);
+    setStockIssues([]);
     setProgressMessage("Starting checkout…");
 
     // Obtain confirmed snapshot before signing to avoid stale subtotal
@@ -203,10 +251,10 @@ export default function CartDrawer() {
           setProgressMessage("Checkout failed: could not confirm cart.");
           return;
         }
-      } else if (hasPendingUpdates) {
+      } else {
         toast.error("Cart confirmation failed. Please retry.");
         setRunning(false);
-        setProgressMessage("Checkout blocked: pending updates failed to persist.");
+        setProgressMessage("Checkout blocked: a confirmed cart snapshot is required.");
         return;
       }
     } catch (err) {
@@ -217,126 +265,208 @@ export default function CartDrawer() {
       return;
     }
 
+    checkoutGroupsRef.current = snapshotGroups;
+
+    // Revalidate live stock/availability against the confirmed snapshot before
+    // any signature is requested. The server remains the source of truth; if a
+    // listing changed since it was added we surface the changes and stop here
+    // rather than signing an order that can no longer be fulfilled (#1401).
+    setProgressMessage("Rechecking stock and availability…");
+    let issues: StockRevalidationIssue[] = [];
+    try {
+      issues = await revalidateCartStock(
+        snapshotGroups.flatMap((g) => g.items),
+      );
+    } catch {
+      toast.error("Availability could not be verified. Please retry.");
+      setRunning(false);
+      setProgressMessage("Checkout blocked: availability could not be verified.");
+      return;
+    }
+    if (operationIdRef.current !== opId) return;
+    if (issues.length > 0) {
+      setStockIssues(issues);
+      setRunning(false);
+      setProgressMessage(
+        "Stock or availability changed. Review the updates before signing.",
+      );
+      toast.error(
+        "Some items changed since you added them. Review the updates before signing.",
+      );
+      return;
+    }
+    setStockIssues([]);
+
     // Derive progress and totals from the confirmed snapshot
     setGroupProgress(
       Object.fromEntries(snapshotGroups.map((g) => [groupKeyOf(g), "pending"])),
     );
 
+    let succeededCount = 0;
+    const failedGroups: OrderFailure[] = [];
+
+    const recordGroupFailure = (
+      farmerWallet: string,
+      currency: string,
+      groupKey: string,
+      error: string,
+    ) => {
+      failedGroups.push({ farmerWallet, currency, groupKey, error });
+      setFailedOrders((prev) => [
+        ...prev,
+        { farmerWallet, currency, groupKey, error },
+      ]);
+      setGroupProgress((prev) => ({ ...prev, [groupKey]: "error" }));
+    };
+
     try {
       // Sequential — Freighter only handles one signing prompt at a time.
-      for (let i = 0; i < groups.length; i++) {
+      for (let i = 0; i < snapshotGroups.length; i++) {
         // Guard: if a newer operation started, abort this one
         if (operationIdRef.current !== opId) break;
-        const group = groups[i];
+        const group = snapshotGroups[i];
         const farmerWallet = group.farmer_wallet;
         const currency = group.currency;
         const gKey = groupKeyOf(group);
         const idxLabel = `${i + 1} of ${snapshotGroups.length}`;
 
-        const gross = BigInt(group.subtotal || "0");
-
-        setProgressMessage(`Creating order ${idxLabel}…`);
-
-        let tokenContractId: string;
         try {
-          tokenContractId = requireTokenContractId(currency);
-        } catch {
-          const error = `Missing token contract for ${currency}.`;
-          setFailedOrders((prev) => [...prev, { farmerWallet, currency, groupKey: gKey, error }]);
-          setGroupProgress((prev) => ({ ...prev, [gKey]: "error" }));
-          continue;
-        }
+          const gross = BigInt(group.subtotal || "0");
 
-        if (gross <= BigInt(0)) {
-          const error = "Amount must be positive.";
-          setFailedOrders((prev) => [...prev, { farmerWallet, currency, groupKey: gKey, error }]);
-          setGroupProgress((prev) => ({ ...prev, [gKey]: "error" }));
-          continue;
-        }
+          setProgressMessage(`Creating order ${idxLabel}…`);
 
-        const { contractId } = getNetworkConfig();
+          let tokenContractId: string;
+          try {
+            tokenContractId = requireTokenContractId(currency);
+          } catch {
+            recordGroupFailure(
+              farmerWallet,
+              currency,
+              gKey,
+              `Missing token contract for ${currency}.`,
+            );
+            continue;
+          }
 
-        // Step A: token approval (best-effort — skip on simulation failure).
-        if (contractId && contractId.trim().length > 0) {
-          const approval = await approveToken(
-            address,
-            tokenContractId,
-            contractId,
-            gross,
-          );
-          if (approval.success && approval.data) {
-            setProgressMessage(`Approving escrow (${idxLabel})…`);
-            const approvalResult = await signAndSubmit(approval.data);
-            if (!approvalResult.success || !approvalResult.txHash) {
-              const error = approvalResult.error || "Approval transaction failed.";
-              setFailedOrders((prev) => [...prev, { farmerWallet, currency, groupKey: gKey, error }]);
-              setGroupProgress((prev) => ({
-                ...prev,
-                [gKey]: "error",
-              }));
-              continue;
+          if (gross <= BigInt(0)) {
+            recordGroupFailure(
+              farmerWallet,
+              currency,
+              gKey,
+              "Amount must be positive.",
+            );
+            continue;
+          }
+
+          const { contractId } = getNetworkConfig();
+
+          // Step A: token approval (best-effort — skip on simulation failure).
+          if (contractId && contractId.trim().length > 0) {
+            const approval = await approveToken(
+              address,
+              tokenContractId,
+              contractId,
+              gross,
+            );
+            if (approval.success && approval.data) {
+              setProgressMessage(`Approving escrow (${idxLabel})…`);
+              const approvalResult = await signAndSubmit(approval.data);
+              if (!approvalResult.success || !approvalResult.txHash) {
+                recordGroupFailure(
+                  farmerWallet,
+                  currency,
+                  gKey,
+                  approvalResult.error || "Approval transaction failed.",
+                );
+                continue;
+              }
             }
           }
-        }
 
-        // Step B: create_order
-        const built = await createOrderWithOrderId(
-          address,
-          farmerWallet,
-          tokenContractId,
-          gross,
-          deadline,
-        );
-
-        if (!built.success || !built.data) {
-          const error =
-            built.error || "Failed to build create_order transaction.";
-          setFailedOrders((prev) => [...prev, { farmerWallet, currency, groupKey: gKey, error }]);
-          setGroupProgress((prev) => ({ ...prev, [gKey]: "error" }));
-          continue;
-        }
-
-        setProgressMessage(`Creating escrow (${idxLabel})…`);
-        const builtData = built.data;
-        const createResult = await signAndSubmit(builtData.txXdr);
-        if (!createResult.success || !createResult.txHash) {
-          const error = createResult.error || "create_order transaction failed.";
-          setFailedOrders((prev) => [...prev, { farmerWallet, currency, groupKey: gKey, error }]);
-          setGroupProgress((prev) => ({ ...prev, [gKey]: "error" }));
-          continue;
-        }
-
-        setSuccessOrders((prev) => [
-          ...prev,
-          {
-            orderId: builtData.orderId,
+          // Step B: create_order
+          const built = await buildCreateOrderTransaction(
+            address,
             farmerWallet,
-            currency,
-            groupKey: gKey,
-            txHash: createResult.txHash!,
-          },
-        ]);
-        setGroupProgress((prev) => ({ ...prev, [gKey]: "success" }));
+            tokenContractId,
+            gross,
+            deadline,
+          );
 
-        // Remove items for this farmer+currency so a partial-failure retry doesn't
-        // duplicate the orders that already succeeded.
-        // Cleanup failures are isolated – they must not mark the escrow as failed
-        // and must not trigger another escrow creation on retry.
-        try {
-          await Promise.all(group.items.map((it) => removeCartItem(it.id)));
-          await refreshCart();
-        } catch (err) {
-          const cleanupError = err instanceof Error ? err.message : "Failed to clear cart items after escrow creation.";
-          setCleanupFailures((prev) => [
-            ...prev,
-            { farmerWallet, error: cleanupError, itemIds: group.items.map((it) => it.id) },
-          ]);
-          // Still refresh to sync any partial removals; ignore secondary errors
-          try {
-            await refreshCart();
-          } catch {
-            // ignore
+          if (!built.success || !built.data) {
+            recordGroupFailure(
+              farmerWallet,
+              currency,
+              gKey,
+              built.error || "Failed to build create_order transaction.",
+            );
+            continue;
           }
+
+          setProgressMessage(`Creating escrow (${idxLabel})…`);
+          const createResult = await signAndSubmit(built.data);
+          if (!createResult.success || !createResult.txHash) {
+            recordGroupFailure(
+              farmerWallet,
+              currency,
+              gKey,
+              createResult.error || "create_order transaction failed.",
+            );
+            continue;
+          }
+
+          succeededCount += 1;
+          setSuccessOrders((prev) => [
+            ...prev,
+            {
+              orderId: null,
+              farmerWallet,
+              currency,
+              groupKey: gKey,
+              txHash: createResult.txHash!,
+            },
+          ]);
+          setGroupProgress((prev) => ({ ...prev, [gKey]: "success" }));
+
+          // Remove items for this farmer+currency so a partial-failure retry doesn't
+          // duplicate the orders that already succeeded.
+          // Cleanup failures are isolated – they must not mark the escrow as failed
+          // and must not trigger another escrow creation on retry.
+          try {
+            await Promise.all(group.items.map((it) => removeCartItem(it.id)));
+            await refreshCart();
+          } catch (err) {
+            const cleanupError = err instanceof Error ? err.message : "Failed to clear cart items after escrow creation.";
+            setCleanupFailures((prev) => [
+              ...prev,
+              { farmerWallet, error: cleanupError, itemIds: group.items.map((it) => it.id) },
+            ]);
+            // Still refresh to sync any partial removals; ignore secondary errors
+            try {
+              await refreshCart();
+            } catch {
+              // ignore
+            }
+          }
+
+          try {
+            const resolvedOrderId = await resolveIndexedOrderId(
+              createResult.txHash!,
+            );
+            if (resolvedOrderId) {
+              setSuccessOrders((prev) =>
+                prev.map((order) =>
+                  order.txHash === createResult.txHash
+                    ? { ...order, orderId: resolvedOrderId }
+                    : order,
+                ),
+              );
+            }
+          } catch {
+          }
+        } catch (err) {
+          const error =
+            err instanceof Error ? err.message : "Failed to create order.";
+          recordGroupFailure(farmerWallet, currency, gKey, error);
         }
       }
     } finally {
@@ -345,7 +475,16 @@ export default function CartDrawer() {
       if (operationIdRef.current === opId) {
         setRunning(false);
         setStep(3);
-        setProgressMessage("Checkout complete.");
+        if (failedGroups.length === 0) {
+          setProgressMessage("Checkout complete.");
+        } else {
+          const failedLabels = failedGroups
+            .map((f) => formatTruncatedAddress(f.farmerWallet))
+            .join(", ");
+          setProgressMessage(
+            `Checkout finished with ${failedGroups.length} failed group${failedGroups.length === 1 ? "" : "s"} (${succeededCount} succeeded): ${failedLabels}`,
+          );
+        }
       }
     }
   }
@@ -397,6 +536,7 @@ export default function CartDrawer() {
                 router.push(`/orders/${orderId}`);
               }}
               onRetryCleanup={() => void retryCleanup()}
+              onRetryResolve={(txHash) => void retryResolveOrder(txHash)}
             />
           ) : empty ? (
             <EmptyCart
@@ -422,6 +562,7 @@ export default function CartDrawer() {
               progressMessage={progressMessage}
               groupProgress={groupProgress}
               hasPendingUpdates={hasPendingUpdates}
+              stockIssues={stockIssues}
             />
           ) : (
             <Step3Result
@@ -433,6 +574,7 @@ export default function CartDrawer() {
                 router.push(`/orders/${orderId}`);
               }}
               onRetryCleanup={() => void retryCleanup()}
+              onRetryResolve={(txHash) => void retryResolveOrder(txHash)}
             />
           )}
         </div>
@@ -671,6 +813,7 @@ function Step2Confirm({
   progressMessage,
   groupProgress,
   hasPendingUpdates,
+  stockIssues,
 }: {
   groups: CartGroup[];
   totalsPerCurrency: Array<{ currency: string; gross: bigint; fee: bigint; net: bigint }>;
@@ -680,9 +823,39 @@ function Step2Confirm({
   progressMessage: string;
   groupProgress: Record<string, GroupStatus>;
   hasPendingUpdates?: boolean;
+  stockIssues?: StockRevalidationIssue[];
 }) {
   return (
     <div className="space-y-5">
+      {stockIssues && stockIssues.length > 0 && (
+        <Card
+          className="border-amber-500/40"
+          role="alert"
+          aria-live="assertive"
+          data-testid="stock-revalidation"
+        >
+          <CardHeader>
+            <CardTitle className="text-amber-600 flex items-center gap-2 text-sm">
+              <X className="size-4" />
+              Availability changed
+            </CardTitle>
+            <p className="text-muted-foreground text-xs">
+              These items changed since you added them. Update your cart before
+              signing.
+            </p>
+          </CardHeader>
+          <CardContent className="space-y-2 text-sm">
+            <ul className="list-inside list-disc space-y-1">
+              {stockIssues.map((issue) => (
+                <li key={`${issue.productId}-${issue.reason}`}>
+                  {issue.message}
+                </li>
+              ))}
+            </ul>
+          </CardContent>
+        </Card>
+      )}
+
       <Input
         type="datetime-local"
         label="Delivery deadline"
@@ -741,12 +914,14 @@ function Step3Result({
   cleanupFailures,
   onView,
   onRetryCleanup,
+  onRetryResolve,
 }: {
   successOrders: OrderSuccess[];
   failedOrders: OrderFailure[];
   cleanupFailures: CleanupFailure[];
   onView: (orderId: string) => void;
   onRetryCleanup: () => void;
+  onRetryResolve: (txHash: string) => void;
 }) {
   return (
     <div className="space-y-5">
@@ -762,24 +937,41 @@ function Step3Result({
           <CardContent className="space-y-3">
             {successOrders.map((o) => (
               <div
-                key={`${o.groupKey}-${o.orderId}`}
+                key={`${o.groupKey}-${o.orderId ?? o.txHash}`}
                 className="flex items-start justify-between gap-3"
               >
                 <div className="min-w-0">
-                  <p className="text-sm font-medium">Order #{o.orderId} · {o.currency}</p>
+                  <p className="text-sm font-medium">
+                    {o.orderId ? `Order #${o.orderId}` : "Order pending confirmation"} · {o.currency}
+                  </p>
+                  {!o.orderId && (
+                    <p className="text-amber-600 text-xs">
+                      Transaction submitted. Waiting for the on-chain order id.
+                    </p>
+                  )}
                   <p className="text-muted-foreground font-mono text-xs break-all">
                     {o.txHash}
                   </p>
                   <p className="text-muted-foreground font-mono text-xs">{formatTruncatedAddress(o.farmerWallet)}</p>
                 </div>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => onView(o.orderId)}
-                >
-                  View
-                  <ExternalLink className="size-3.5" />
-                </Button>
+                {o.orderId ? (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => onView(o.orderId!)}
+                  >
+                    View
+                    <ExternalLink className="size-3.5" />
+                  </Button>
+                ) : (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => onRetryResolve(o.txHash)}
+                  >
+                    Check again
+                  </Button>
+                )}
               </div>
             ))}
           </CardContent>
@@ -907,7 +1099,7 @@ function SubtotalRow({
   const fee = feeFromGrossStroops(gross);
   const net = gross - fee;
   return (
-    <div className="space-y-1 text-xs">
+    <div className="space-y-1 text-xs" data-testid="group-totals">
       <div className="flex justify-between">
         <span className="text-muted-foreground">Subtotal</span>
         <span>

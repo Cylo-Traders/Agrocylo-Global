@@ -1,8 +1,8 @@
 import path from "node:path";
 import type { NextConfig } from "next";
-import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertEndpointsValid } from "./src/lib/endpointValidator";
+import { assertMarketplaceBuildConfig } from "./src/lib/marketplaceBuildConfig";
 
 // ── Resolve repository root for Turbopack ────────────────────────────────
 // Issue #918: previous implementation used process.cwd() + a literal Windows
@@ -56,6 +56,16 @@ const repoRoot = getRepoRoot();
 function validateNetworkConfig() {
   const isProd = process.env.NODE_ENV === "production";
 
+  assertMarketplaceBuildConfig(
+    {
+      NEXT_PUBLIC_CONTRACT_ID: process.env.NEXT_PUBLIC_CONTRACT_ID,
+      NEXT_PUBLIC_NATIVE_TOKEN_CONTRACT_ID:
+        process.env.NEXT_PUBLIC_NATIVE_TOKEN_CONTRACT_ID,
+      NEXT_PUBLIC_DEMO_MODE: process.env.NEXT_PUBLIC_DEMO_MODE,
+    },
+    isProd,
+  );
+
   // EndpointValidator covers missing/empty, malformed, unsupported scheme,
   // and http-only-for-localhost rules. It reports ALL invalid vars at once
   // and never echoes raw values.
@@ -100,9 +110,8 @@ validateNetworkConfig();
 // (Issue #755), so the bundler root has to be the workspace root — pointing it
 // at the app directory puts `next` itself outside the root and reproduces the
 // "couldn't find the Next.js package" / build-manifest ENOENT startup failure.
-// `__dirname` (never process.cwd()) keeps this stable when the app is started
-// through Turborepo or from another directory.
-const workspaceRoot = path.resolve(__dirname, "..");
+// getRepoRoot() derives the root from the config file location (never
+// process.cwd()), keeping it stable when started through Turborepo.
 
 const sorobanRpc = new URL(process.env.NEXT_PUBLIC_SOROBAN_RPC_URL || "https://soroban-testnet.stellar.org").hostname;
 const horizonHostname = new URL(process.env.NEXT_PUBLIC_HORIZON_URL || "https://horizon-testnet.stellar.org").hostname;
@@ -133,11 +142,23 @@ async function headers() {
   ];
 }
 
+async function rewrites() {
+  const backend = process.env.API_PROXY_TARGET ?? "http://localhost:5000";
+  return [
+    {
+      source: "/api/:path*",
+      destination: `${backend.replace(/\/$/, "")}/:path*`,
+    },
+  ];
+}
+
 const nextConfig: NextConfig = {
+  transpilePackages: ["@agrocylo/instrumentation"],
   output: "standalone",
   headers,
+  rewrites,
   turbopack: {
-    root: workspaceRoot,
+    root: repoRoot,
   },
   images: {
     qualities: [75, 100],

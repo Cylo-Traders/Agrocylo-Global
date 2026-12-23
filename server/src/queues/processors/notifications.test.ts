@@ -7,6 +7,7 @@ vi.mock('../../services/wsEventBus.js', () => ({ publishWsEvent: vi.fn() }));
 vi.mock('../../services/notificationService.js', () => ({
   NotificationService: {
     notify: vi.fn(),
+    notifyFromEscrowEvent: vi.fn(),
   },
 }));
 
@@ -255,11 +256,49 @@ describe('processNotifications', () => {
     });
   });
 
-  describe("unknown job name", () => {
-    it("should reject unrecognized job names", async () => {
-      const job = makeJob("unknown-notification", { some: "data" });
+  describe('unknown job name', () => {
+    it('should reject unrecognized job names', async () => {
+      const job = makeJob('unknown-notification', { some: 'data' });
 
-      await expect(processNotifications(job)).rejects.toThrow("Unknown notification job name");
+      await expect(processNotifications(job)).rejects.toThrow('Unknown notification job name');
+    });
+  });
+
+  describe('notification persistence retry jobs (#1519)', () => {
+    it('rethrows transient DB failure on persist-notification so BullMQ retries', async () => {
+      vi.mocked(NotificationService.notify).mockRejectedValueOnce(new Error('DB timeout'));
+      const job = makeJob('persist-notification', {
+        walletAddress: 'WALLET_1',
+        type: 'order_created',
+        orderId: 'order-1',
+        sourceEventId: 'evt-1',
+      });
+
+      await expect(processNotifications(job)).rejects.toThrow('DB timeout');
+
+      vi.mocked(NotificationService.notify).mockResolvedValueOnce(undefined);
+      await expect(
+        processNotifications(makeJob('persist-notification', job.data, { attemptsMade: 1 }))
+      ).resolves.toBeUndefined();
+      expect(NotificationService.notify).toHaveBeenCalledTimes(2);
+    });
+
+    it('logs permanentFailure when final retry attempt exhausts attempts', async () => {
+      vi.mocked(NotificationService.notifyFromEscrowEvent).mockRejectedValueOnce(
+        new Error('Connection refused')
+      );
+      const job = makeJob(
+        'retry-escrow-notification',
+        { action: 'created', orderId: 'order-9', buyerAddress: 'B1', farmerAddress: 'F1' },
+        { attemptsMade: 4, opts: { attempts: 5 } }
+      );
+
+      await expect(processNotifications(job)).rejects.toThrow('Connection refused');
+      expect(logger.error).toHaveBeenCalledWith(
+        'Notification job failed',
+        expect.any(Error),
+        expect.objectContaining({ permanentFailure: true, maxAttempts: 5 })
+      );
     });
   });
 });

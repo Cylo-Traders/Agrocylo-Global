@@ -1,39 +1,37 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import Wrapper from "@/components/shared/wrapper";
-import { apiRequest, ApiRequestError } from "@/lib/apiHelper";
 import { Button } from "@/components/ui/button";
-import { Wrench, Sprout, ShieldCheck, RefreshCw, Plus } from "lucide-react";
+import { Wrench, ShieldCheck, RefreshCw, Plus, CalendarDays } from "lucide-react";
+import { useWallet } from "@/hooks/useWallet";
+import {
+  createEquipmentListing,
+  fetchEquipmentListings,
+  fetchMyEquipmentRentals,
+  rentEquipment,
+  returnEquipmentRental,
+  type EquipmentListing,
+  type ListingType,
+  type MyEquipmentRental,
+} from "@/services/equipmentService";
 
-interface EquipmentListing {
-  id: string;
-  ownerWallet: string;
-  title: string;
-  description?: string;
-  listingType: "SEED" | "TOOL" | "EQUIPMENT_RENTAL";
-  pricePerUnit: string | number;
-  depositAmount: string | number;
-  currency: string;
-  unit: string;
-  location?: string;
-  isAvailable: boolean;
-  rentals?: EquipmentRental[];
+function errorMessage(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback;
 }
 
-interface EquipmentRental {
-  id: string;
-  listingId: string;
-  renterWallet: string;
-  startDate: string;
-  endDate: string;
-  status: string;
-  depositAmount: string | number;
-  depositRefunded: boolean;
+function formatDate(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString();
 }
 
 export default function EquipmentPage() {
+  const { address, authenticated } = useWallet();
   const [listings, setListings] = useState<EquipmentListing[]>([]);
+  // Private rental view (renter / lister only) — status and return actions
+  // are not part of the public listing payload (#1597).
+  const [myRentals, setMyRentals] = useState<MyEquipmentRental[]>([]);
+  const [myRentalsError, setMyRentalsError] = useState("");
   const [filterType, setFilterType] = useState<string>("ALL");
   const [loading, setLoading] = useState(false);
   const [formError, setFormError] = useState("");
@@ -57,60 +55,41 @@ export default function EquipmentPage() {
 
   // Return Action State
   const [returningRentalId, setReturningRentalId] = useState<string | null>(null);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const [actionError, setActionError] = useState("");
 
-  const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000";
-
-  const fetchListings = async () => {
+  const fetchListings = useCallback(async () => {
     try {
-      const params = new URLSearchParams();
-      if (filterType !== "ALL") params.set("listingType", filterType);
-      const query = params.toString() ? `?${params.toString()}` : "";
-      const res = await fetch(`${API_BASE}/equipment/listings${query}`);
-      if (res.ok) {
-        const data = await res.json();
-        setListings(Array.isArray(data) ? data : (data.items ?? []));
-        setNextCursor(res.headers.get("X-Next-Cursor"));
-      }
+      const data = await fetchEquipmentListings(
+        filterType === "ALL" ? undefined : (filterType as ListingType),
+      );
+      setListings(data);
     } catch {
       // API fallback
     }
-  };
-
-  useEffect(() => {
-    fetchListings();
   }, [filterType]);
 
-  const loadMoreListings = async () => {
-    if (!nextCursor) return;
+  const fetchMyRentals = useCallback(async () => {
+    // Signed-out viewers never render this section, so nothing to clear.
+    if (!authenticated || !address) return;
     try {
-      const query = filterType === "ALL" ? "" : `?listingType=${filterType}&`;
-      const sep = query ? "&" : "?";
-      const res = await fetch(`${API_BASE}/equipment/listings${query}${sep}cursor=${encodeURIComponent(nextCursor)}`);
-      if (!res.ok) return;
-      const data = await res.json();
-      const incoming: EquipmentListing[] = Array.isArray(data) ? data : (data.items ?? []);
-      setListings((prev) => {
-        const seen = new Set(prev.map((item) => item.id));
-        return [...prev, ...incoming.filter((item) => !seen.has(item.id))];
-      });
-      setNextCursor(res.headers.get("X-Next-Cursor"));
-    } catch {
-      setActionError("Could not load more listings.");
+      setMyRentals(await fetchMyEquipmentRentals());
+      setMyRentalsError("");
+    } catch (err) {
+      setMyRentalsError(errorMessage(err, "Could not load your rentals."));
     }
-  };
+  }, [address, authenticated]);
 
-  const messageFromError = (err: unknown) =>
-    err instanceof ApiRequestError
-      ? `${err.status === 401 || err.status === 403 ? "Authentication required: " : ""}${err.message}`
-      : "Network error. Could not connect to backend server.";
+  useEffect(() => {
+    void fetchListings();
+  }, [fetchListings]);
+
+  useEffect(() => {
+    void fetchMyRentals();
+  }, [fetchMyRentals]);
 
   const handleCreateListing = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError("");
     setFormSuccess("");
-    setActionError("");
 
     if (!ownerWallet || !title || !pricePerUnit) {
       setFormError("Owner Wallet, Title, and Price are required.");
@@ -119,27 +98,24 @@ export default function EquipmentPage() {
 
     setLoading(true);
     try {
-      await apiRequest("/equipment/listings", {
-        method: "POST",
-        body: {
-          ownerWallet,
-          title,
-          description,
-          listingType,
-          pricePerUnit: parseFloat(pricePerUnit),
-          depositAmount: parseFloat(depositAmount || "0"),
-          currency,
-          unit,
-        },
+      await createEquipmentListing({
+        ownerWallet,
+        title,
+        description,
+        listingType,
+        pricePerUnit: parseFloat(pricePerUnit),
+        depositAmount: parseFloat(depositAmount || "0"),
+        currency,
+        unit,
       });
       setFormSuccess("Listing created successfully!");
       setTitle("");
       setDescription("");
       setPricePerUnit("");
       setDepositAmount("0");
-      fetchListings();
+      void fetchListings();
     } catch (err) {
-      setFormError(messageFromError(err));
+      setFormError(errorMessage(err, "Failed to create listing"));
     } finally {
       setLoading(false);
     }
@@ -147,43 +123,45 @@ export default function EquipmentPage() {
 
   const handleRentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setActionError("");
     if (!rentingListing || !renterWallet || !startDate || !endDate) return;
 
     try {
-      await apiRequest("/equipment/rent", {
-        method: "POST",
-        body: { listingId: rentingListing.id, renterWallet, startDate, endDate },
+      await rentEquipment({
+        listingId: rentingListing.id,
+        renterWallet,
+        startDate,
+        endDate,
       });
-      setFormSuccess("Equipment rented successfully! Deposit held in escrow.");
+      alert("Equipment rented successfully! Deposit held in escrow.");
       setRentingListing(null);
       setRenterWallet("");
       setStartDate("");
       setEndDate("");
-      fetchListings();
+      void fetchListings();
+      void fetchMyRentals();
     } catch (err) {
-      setActionError(messageFromError(err));
+      alert(errorMessage(err, "Rental request failed."));
     }
   };
 
   const handleReturnEquipment = async (rentalId: string) => {
-    setActionError("");
+    if (returningRentalId) return;
+    setReturningRentalId(rentalId);
     try {
-      const data = await apiRequest<{ message?: string }>(`/equipment/rentals/${rentalId}/return`, {
-        method: "POST",
-        body: { confirmCondition: true },
-      });
-      setFormSuccess(data.message || "Equipment returned and deposit refunded!");
-      fetchListings();
+      const data = await returnEquipmentRental(rentalId);
+      alert(data.message || "Equipment returned.");
+      void fetchListings();
+      void fetchMyRentals();
     } catch (err) {
-      setActionError(messageFromError(err));
+      alert(errorMessage(err, "Return action failed."));
+    } finally {
+      setReturningRentalId(null);
     }
   };
 
   return (
     <div className="min-h-screen pb-16 pt-28">
       <Wrapper>
-        {actionError && <p className="text-sm text-destructive mb-4" role="alert">{actionError}</p>}
         {/* Banner highlighting farmer-to-farmer non-edible marketplace */}
         <div className="mb-8 rounded-3xl bg-gradient-to-r from-amber-500/10 via-amber-500/5 to-transparent p-6 border border-amber-500/20">
           <div className="flex items-center gap-3 text-amber-600 font-semibold mb-2">
@@ -253,7 +231,7 @@ export default function EquipmentPage() {
                 <label className="block font-medium mb-1">Category / Listing Type</label>
                 <select
                   value={listingType}
-                  onChange={(e) => setListingType(e.target.value as any)}
+                  onChange={(e) => setListingType(e.target.value as "SEED" | "TOOL" | "EQUIPMENT_RENTAL")}
                   className="w-full rounded-xl border border-input bg-background px-3 py-2 text-sm"
                 >
                   <option value="EQUIPMENT_RENTAL">Equipment Rental</option>
@@ -310,6 +288,47 @@ export default function EquipmentPage() {
 
           {/* Listings Feed */}
           <div className="lg:col-span-2 space-y-4">
+            {authenticated && (
+              <section aria-labelledby="my-rentals-heading" className="rounded-2xl border border-border bg-card p-5 space-y-3">
+                <h2 id="my-rentals-heading" className="text-lg font-semibold">Your Rentals</h2>
+                {myRentalsError && (
+                  <p role="alert" className="text-sm text-destructive">{myRentalsError}</p>
+                )}
+                {!myRentalsError && myRentals.length === 0 && (
+                  <p className="text-sm text-muted-foreground">You have no rentals as a renter or lister.</p>
+                )}
+                {myRentals.map((r) => (
+                  <div
+                    key={r.id}
+                    data-testid={`my-rental-${r.id}`}
+                    className="flex flex-wrap items-center justify-between gap-2 text-xs bg-muted/40 p-3 rounded-lg"
+                  >
+                    <div className="space-y-0.5">
+                      <p className="font-semibold text-sm">{r.listingTitle}</p>
+                      <p>
+                        {formatDate(r.startDate)} – {formatDate(r.endDate)} · {r.role === "LISTER" ? "You listed this" : "You rented this"}
+                      </p>
+                      <p>
+                        Status: {r.status} · Deposit: {r.depositAmount} {r.currency} ({r.depositStatus})
+                      </p>
+                    </div>
+                    {r.canReturn && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={returningRentalId === r.id}
+                        onClick={() => handleReturnEquipment(r.id)}
+                        className="h-7 text-xs gap-1"
+                      >
+                        <RefreshCw className="size-3" />
+                        {returningRentalId === r.id ? "Returning..." : "Return & Refund"}
+                      </Button>
+                    )}
+                  </div>
+                ))}
+              </section>
+            )}
+
             <h2 className="text-xl font-semibold mb-4">Available Inputs & Machinery</h2>
             {listings.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-border p-8 text-center text-muted-foreground">
@@ -338,24 +357,19 @@ export default function EquipmentPage() {
                       </div>
                     )}
 
-                    {/* Active Rentals for this listing */}
+                    {/* Booked windows: public listings only expose dates, never renters */}
                     {l.rentals && l.rentals.length > 0 && (
                       <div className="mt-3 pt-3 border-t border-border space-y-2">
-                        <p className="text-xs font-semibold text-muted-foreground">Active Rentals:</p>
+                        <p className="text-xs font-semibold text-muted-foreground">Booked:</p>
                         {l.rentals.map((r) => (
-                          <div key={r.id} className="flex items-center justify-between text-xs bg-muted/40 p-2 rounded-lg">
-                            <span>Status: {r.status}</span>
-                            {r.status === "ACTIVE" && (
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                onClick={() => handleReturnEquipment(r.id)}
-                                className="h-7 text-xs gap-1"
-                              >
-                                <RefreshCw className="size-3" />
-                                Return & Refund
-                              </Button>
-                            )}
+                          <div
+                            key={`${r.startDate}-${r.endDate}`}
+                            className="flex items-center gap-1.5 text-xs bg-muted/40 p-2 rounded-lg"
+                          >
+                            <CalendarDays className="size-3" />
+                            <span>
+                              {formatDate(r.startDate)} – {formatDate(r.endDate)}
+                            </span>
                           </div>
                         ))}
                       </div>
@@ -427,9 +441,6 @@ export default function EquipmentPage() {
               </form>
             </div>
           </div>
-        )}
-        {nextCursor && (
-          <div className="mt-6 text-center"><Button variant="outline" onClick={loadMoreListings}>Load more listings</Button></div>
         )}
       </Wrapper>
     </div>

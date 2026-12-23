@@ -1,4 +1,15 @@
-const CACHE_NAME = "agrocylo-v2";
+// Cache Storage is shared by every app/feature on this origin, so activation
+// only ever deletes caches this app owns (Issue #1475).
+const CACHE_PREFIX = "agrocylo-sw-";
+const CACHE_NAME = `${CACHE_PREFIX}v3`;
+// Pre-prefix names this app used before (e.g. "agrocylo-v2").
+const LEGACY_CACHE_PATTERN = /^agrocylo-v\d+$/;
+
+function isObsoleteAppCache(name) {
+  if (name === CACHE_NAME) return false;
+  return name.startsWith(CACHE_PREFIX) || LEGACY_CACHE_PATTERN.test(name);
+}
+
 const OFFLINE_URL = "/offline";
 const PRECACHE_URLS = [
   "/",
@@ -8,11 +19,30 @@ const PRECACHE_URLS = [
   "/icon-512x512.svg",
 ];
 
+async function precacheResources(cacheName, urls) {
+  const cache = await caches.open(cacheName);
+  const results = await Promise.allSettled(urls.map((url) => cache.add(url)));
+  const failed = results.filter((result) => result.status === "rejected").length;
+  if (failed > 0) {
+    console.warn(`SW: ${failed} precache resource(s) unavailable`);
+  }
+}
+
+function normalizeNotificationTarget(value) {
+  if (typeof value !== "string" || value.trim() === "") return "/";
+  try {
+    const target = new URL(value, self.location.origin);
+    return target.origin === self.location.origin
+      ? `${target.pathname}${target.search}${target.hash}`
+      : "/";
+  } catch {
+    return "/";
+  }
+}
+
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) => cache.addAll(PRECACHE_URLS))
+    precacheResources(CACHE_NAME, PRECACHE_URLS)
       .catch(() => {
         // Precache failure is non-fatal — app still works online.
         // Offline fallback may not be available on first install.
@@ -27,7 +57,7 @@ self.addEventListener("activate", (event) => {
     caches.keys().then((cacheNames) => {
       return Promise.all(
         cacheNames
-          .filter((name) => name !== CACHE_NAME)
+          .filter(isObsoleteAppCache)
           .map((name) => caches.delete(name)),
       );
     }),
@@ -77,14 +107,28 @@ self.addEventListener("fetch", (event) => {
   }
 });
 
+function parsePushPayload(event) {
+  if (!event.data) return null;
+  try {
+    const data = event.data.json();
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
 self.addEventListener("push", (event) => {
-  const data = event.data ? event.data.json() : {};
-  const title = data.title || "Agrocylo Global";
+  const data = parsePushPayload(event) || {};
+  const title = typeof data.title === "string" && data.title.trim() ? data.title : "Cylo Global";
   const options = {
-    body: data.body || "You have a new notification.",
-    icon: "/icon-192x192.svg",
-    badge: "/favicon.svg",
-    data: data.url || "/",
+    body:
+      typeof data.body === "string" && data.body.trim()
+        ? data.body
+        : "You have a new notification.",
+    icon: typeof data.icon === "string" && data.icon.trim() ? data.icon : "/icon-192x192.svg",
+    badge: typeof data.badge === "string" && data.badge.trim() ? data.badge : "/favicon.svg",
+    data: normalizeNotificationTarget(data.url),
   };
 
   event.waitUntil(self.registration.showNotification(title, options));
@@ -92,11 +136,5 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  event.waitUntil(self.clients.openWindow(event.notification.data));
-});
-
-self.addEventListener("sync", (event) => {
-  if (event.tag === "sync-updates") {
-    console.log("Syncing in background");
-  }
+  event.waitUntil(self.clients.openWindow(normalizeNotificationTarget(event.notification.data)));
 });

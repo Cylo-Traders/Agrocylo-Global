@@ -1,8 +1,10 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useCallback } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
+import { useAsyncResource } from "@/hooks/useAsyncResource";
+import { apiBaseUrl } from "@/lib/apiConfig";
 
 const FarmerMap = dynamic(() => import("./FarmerMap").then((mod) => ({ default: mod.default })), {
   ssr: false,
@@ -18,23 +20,47 @@ interface WeatherAdvisory {
   expiresAt?: string;
 }
 
+/**
+ * Server envelope (Issue #1341). `status` is authoritative: an empty
+ * `advisories` list only means "nothing active" when status is `ok`.
+ */
+interface AdvisoryResponse {
+  status: "ok" | "stale" | "unavailable";
+  advisories: WeatherAdvisory[];
+  fetchedAt: string | null;
+  ageSeconds: number | null;
+  reason?: "provider_not_configured" | "provider_error" | "data_expired";
+  radiusKm?: number;
+}
+
+function isAdvisoryResponse(value: unknown): value is AdvisoryResponse {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    (v.status === "ok" || v.status === "stale" || v.status === "unavailable") &&
+    Array.isArray(v.advisories)
+  );
+}
+
+function formatAge(ageSeconds: number | null, fetchedAt: string | null): string | null {
+  if (ageSeconds === null || !fetchedAt) return null;
+  if (ageSeconds < 60) return "Updated just now";
+  const minutes = Math.floor(ageSeconds / 60);
+  if (minutes < 60) return `Updated ${minutes} min ago`;
+  return `Updated ${new Date(fetchedAt).toLocaleString()}`;
+}
+
 interface WeatherAdvisoryWidgetProps {
   farmerId?: string;
   location?: { lat: number; lng: number };
 }
 
 export function WeatherAdvisoryWidget({ farmerId, location }: WeatherAdvisoryWidgetProps) {
-  const [advisories, setAdvisories] = useState<WeatherAdvisory[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    fetchAdvisories();
-  }, [farmerId, location]);
-
-  const fetchAdvisories = async () => {
-    try {
-      setLoading(true);
+  // Callback before the resource that runs it (#1084): the fetch is keyed by
+  // its inputs and aborted when they change or the owner unmounts, so a slow
+  // response can never be rendered for the wrong location.
+  const fetchAdvisories = useCallback(
+    async (signal: AbortSignal) => {
       const params = new URLSearchParams();
       if (farmerId) params.append("farmerId", farmerId);
       if (location) {
@@ -42,18 +68,35 @@ export function WeatherAdvisoryWidget({ farmerId, location }: WeatherAdvisoryWid
         params.append("lng", location.lng.toString());
       }
 
-      const response = await fetch(`/api/weather/advisories?${params}`);
-      if (!response.ok) throw new Error("Failed to fetch advisories");
+      const url =
+        apiBaseUrl(process.env.NEXT_PUBLIC_API_URL) +
+        `/weather/advisories?${params}`;
 
-      const data = await response.json();
-      setAdvisories(data);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load weather data");
-    } finally {
-      setLoading(false);
-    }
-  };
+      const response = await fetch(url, { signal });
+      // 503 carries the same envelope with status "unavailable" — render it
+      // as an explicit unavailable state rather than a generic error.
+      if (!response.ok && response.status !== 503) {
+        throw new Error("Failed to fetch weather data");
+      }
+
+      const body: unknown = await response.json();
+      if (!isAdvisoryResponse(body)) {
+        throw new Error("Unexpected weather advisory response");
+      }
+      return body;
+    },
+    [farmerId, location],
+  );
+
+  const requestKey = `${farmerId ?? ""}|${location?.lat ?? ""}|${location?.lng ?? ""}`;
+  const { data, error, loading, reload } = useAsyncResource(
+    requestKey,
+    fetchAdvisories,
+  );
+
+  const advisories = data?.advisories ?? [];
+  const status = data?.status;
+  const freshness = data ? formatAge(data.ageSeconds, data.fetchedAt) : null;
 
   const getSeverityColor = (severity: string) => {
     const colors = {
@@ -78,8 +121,10 @@ export function WeatherAdvisoryWidget({ farmerId, location }: WeatherAdvisoryWid
   if (loading) {
     return (
       <div className="bg-white border rounded-lg p-6 shadow-sm animate-pulse">
-        <div className="h-6 bg-gray-200 rounded w-1/3 mb-4"></div>
-        <div className="h-32 bg-gray-200 rounded"></div>
+        {/* The heading stays visible while loading so assistive technology and
+            screen readers keep the widget's name on screen. */}
+        <h3 className="text-lg font-semibold mb-2">Weather Advisories</h3>
+        <div className="h-32 bg-gray-200 rounded" aria-hidden="true"></div>
       </div>
     );
   }
@@ -91,9 +136,29 @@ export function WeatherAdvisoryWidget({ farmerId, location }: WeatherAdvisoryWid
         <div className="bg-red-50 border border-red-200 rounded p-3">
           <p className="text-red-600 text-sm">{error}</p>
           <button
-            onClick={fetchAdvisories}
+            onClick={reload}
             className="mt-2 text-red-600 text-sm underline"
           >
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (status === "unavailable") {
+    return (
+      <div className="bg-white border rounded-lg p-6 shadow-sm">
+        <h3 className="text-lg font-semibold mb-2">Weather Advisories</h3>
+        <div className="bg-gray-50 border border-gray-200 rounded p-3" role="status">
+          <p className="text-gray-700 text-sm font-medium">
+            Weather advisory data is currently unavailable
+          </p>
+          <p className="text-gray-500 text-xs mt-1">
+            We can&apos;t confirm current conditions for your area. Check local
+            weather services before acting.
+          </p>
+          <button onClick={reload} className="mt-2 text-gray-700 text-sm underline">
             Retry
           </button>
         </div>
@@ -119,13 +184,25 @@ export function WeatherAdvisoryWidget({ farmerId, location }: WeatherAdvisoryWid
         </Link>
       </div>
 
+      {status === "stale" && (
+        <div
+          className="bg-yellow-50 border border-yellow-200 rounded p-3 mb-3 text-sm text-yellow-800"
+          role="status"
+        >
+          Showing the last available update — advisory data may be out of date.
+        </div>
+      )}
+
       {activeAdvisories.length === 0 ? (
         <div className="text-center py-8">
-          <span className="text-4xl mb-2 block" aria-hidden="true">
-            ☀️
-          </span>
+          {/* Issue #1341: no rows is not a forecast — never imply favorable
+              conditions, only that no advisory is currently issued. */}
           <p className="text-gray-600">No active weather advisories</p>
-          <p className="text-sm text-gray-500 mt-1">Conditions are favorable</p>
+          <p className="text-sm text-gray-500 mt-1">
+            {status === "stale"
+              ? "None were active in the last update we received."
+              : "No advisories are currently issued for your area."}
+          </p>
         </div>
       ) : (
         <div className="space-y-3">
@@ -169,15 +246,20 @@ export function WeatherAdvisoryWidget({ farmerId, location }: WeatherAdvisoryWid
                   {
                     id: farmerId || "current",
                     name: "Your Location",
-                    location,
+                    latitude: location.lat,
+                    longitude: location.lng,
                   },
                 ]}
-                center={location}
-                zoom={10}
               />
             </div>
           )}
         </div>
+      )}
+
+      {freshness && (
+        <p className="text-xs text-gray-500 mt-3" data-testid="advisory-freshness">
+          {freshness}
+        </p>
       )}
     </div>
   );

@@ -2,7 +2,7 @@
 
 > **Status:** code-complete and unit-tested in this PR. **Not yet demonstrated
 > against a real Sentry project or a live staging environment** — see
-> [Verification status](#verification-status) at the bottom before treating
+> [Verification status](#verification-notes-updated-after-actually-running-things) at the bottom before treating
 > any alert as "proven" in the sense Issue #756's acceptance criteria mean.
 
 ## What's instrumented, and where
@@ -43,6 +43,14 @@ individual message string.
 | `alert_type` | Fires when | Severity |
 |---|---|---|
 | `contract_watcher_ingestion_failure` | An event fails to persist and is moved to dead-letter (both watchers), or a ledger gap exceeds the backfill batch size | High — indexing is stuck or data may be missed |
+
+### Reorg rollback metrics (production watcher)
+
+`agro-production/server` exposes bounded-cardinality counters (no contract IDs / tx hashes as labels):
+- `reorg_rollbacks_total` — successful rollback operations.
+- `reorg_reverted_transactions_total` — transaction rows deleted by successful rollbacks.
+
+The JSON snapshot at `GET /metrics/events` also includes `reorg_rollbacks` and `reorg_reverted_transactions`. Failed rollbacks log an error and do not increment these counters.
 | `contract_watcher_poll_error` | A watcher's poll iteration throws (both watchers) | High — could mean the RPC endpoint is down |
 | `reconciliation_drift` | The scheduled sweep finds ≥1 transaction whose DB status disagrees with its ledger/watcher-derived status | High — this is the signal Issue 8 introduced a metric for but never wired a job to produce |
 | `scheduled_job_failed` | A BullMQ job (root server — includes `aggregate-price-index`) exhausts all retry attempts, or a whole weather-polling/reconciliation-sweep cycle throws before producing any result | High — exactly the "shipped in a silently-never-started state" failure mode this issue calls out |

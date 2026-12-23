@@ -11,7 +11,7 @@ mainnet. It ties together the pieces that already exist in isolation:
 - `docs/CONTRACT_UPGRADES.md` — upgrade + migrate sequencing
 - `docs/deployment/README.md` — backend / frontend CI/CD and Fly.io rollback
 - `DISASTER_RECOVERY.md` — database backup / restore
-- `agro-production/contract/production_escrow/SETTLEMENT_POLICY.md` — fund-release rules
+- `contracts/production_escrow/SETTLEMENT_POLICY.md` — fund-release rules
 
 > **Irreversibility warning.** Contract deploys and `initialize` calls are
 > **permanent**. There is no "undo" for an on-chain deploy. Once mainnet contracts
@@ -143,8 +143,8 @@ Follow `docs/deployment/CONTRACTS.md` §"Deployment Steps" exactly.
 | 2.3 | `initialize` all 4 in dependency order (governance → escrow → registry → basket) | CO | `get_admin` on each; `production_escrow` supported_tokens = mainnet USDC |
 | 2.4 | `set_registry_contract` on escrow | CO | `get_registry_contract` = registry ID |
 | 2.5 | `set_governance_contract` on escrow, registry, basket | CO | `get_governance_contract` x3 |
-| 2.6 | `set_guardian` on escrow, registry, basket = guardian multisig | CO | `get_guardian` x3 = multisig addr |
-| 2.7 | `set_attester` on escrow | CO | `get_attester` = attester addr |
+| 2.6 | `set_guardian` on escrow, registry, basket, production_escrow = guardian multisig | CO | `get_guardian` x4 = multisig addr |
+| 2.7 | `set_attester` on production_escrow | CO | `get_attester` = attester addr |
 | 2.8 | Set Ramp Stage 1 campaign value cap (§8) via init param or governance param | CO | Read back cap = configured value |
 | 2.9 | Freeze `deployments/mainnet.json`, commit to repo, tag `mainnet-deploy-v1` | CO | Commit pushed |
 
@@ -241,7 +241,7 @@ is on-chain.**
 ## 7. Settlement Policy Compliance Checklist (Gate G8)
 
 Before launch, confirm each item from
-`agro-production/contract/production_escrow/SETTLEMENT_POLICY.md` §"Compliance
+`contracts/production_escrow/SETTLEMENT_POLICY.md` §"Compliance
 Checklist", with the verifying PR/commit or test noted:
 
 | Item | Verified by | Ref |

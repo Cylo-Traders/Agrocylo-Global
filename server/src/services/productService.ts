@@ -11,10 +11,12 @@ export interface ProductWriteInput {
   description?: string | null;
   category?: string | null;
   price_per_unit?: string;
-  currency?: 'STRK' | 'USDC';
+  currency?: 'USDC' | 'XLM' | 'EURC' | 'STRK' | string;
   unit?: string;
   stock_quantity?: string | null;
   location?: string;
+  chain_network?: string | null;
+  delivery_window?: string | null;
   is_available?: boolean;
 }
 
@@ -67,6 +69,8 @@ function toProductDto(product: Product): ProductDto {
     stock_quantity: product.stockQuantity?.toString() ?? null,
     location: product.location,
     image_url: product.imageUrl,
+    chain_network: product.chainNetwork,
+    delivery_window: product.deliveryWindow,
     is_available: product.isAvailable,
     created_at: product.createdAt,
     updated_at: product.updatedAt,
@@ -80,39 +84,73 @@ function decimalFilter(value: string | undefined): Prisma.Decimal | undefined {
   return new Prisma.Decimal(value);
 }
 
+type SortOption = 'price_asc' | 'price_desc' | 'newest' | 'distance';
+
 export async function listProducts(params: {
   farmer?: string;
   category?: string;
+  categories?: string;
   search?: string;
+  q?: string;
   location?: string;
   minPrice?: string;
   maxPrice?: string;
+  price_min?: string;
+  price_max?: string;
   page?: string;
   pageSize?: string;
+  page_size?: string;
   includeUnavailable?: boolean;
-}): Promise<{ page: number; page_size: number; total: number; totalPages: number; items: ProductDto[] }> {
+  include_unavailable?: boolean;
+  sort?: string;
+  lat?: string;
+  lng?: string;
+}): Promise<{
+  page: number;
+  page_size: number;
+  total: number;
+  totalPages: number;
+  items: ProductDto[];
+}> {
   const page = parsePage(params.page, 1);
-  const pageSize = Math.min(parsePage(params.pageSize, 20), 100);
-  const where: Prisma.ProductWhereInput = params.includeUnavailable ? {} : { isAvailable: true };
+  const pageSize = Math.min(parsePage(params.pageSize || params.page_size, 20), 100);
+  const where: Prisma.ProductWhereInput =
+    params.includeUnavailable || params.include_unavailable ? {} : { isAvailable: true };
 
   if (params.farmer) {
     where.farmerWallet = params.farmer.toLowerCase();
   }
+
+  // Support both singular 'category' and plural 'categories'
   if (params.category) {
     where.category = params.category;
+  } else if (params.categories) {
+    const categoryList = params.categories
+      .split(',')
+      .map((c) => c.trim())
+      .filter(Boolean);
+    if (categoryList.length > 0) {
+      where.category = { in: categoryList };
+    }
   }
-  if (params.search) {
+
+  // Support both 'search' and 'q'
+  const searchTerm = params.search || params.q;
+  if (searchTerm) {
     where.OR = [
-      { name: { contains: params.search, mode: 'insensitive' } },
-      { description: { contains: params.search, mode: 'insensitive' } },
-      { category: { contains: params.search, mode: 'insensitive' } },
+      { name: { contains: searchTerm, mode: 'insensitive' } },
+      { description: { contains: searchTerm, mode: 'insensitive' } },
+      { category: { contains: searchTerm, mode: 'insensitive' } },
     ];
   }
+
   if (params.location) {
     where.location = { contains: params.location, mode: 'insensitive' };
   }
-  const minPrice = decimalFilter(params.minPrice);
-  const maxPrice = decimalFilter(params.maxPrice);
+
+  // Support both naming conventions
+  const minPrice = decimalFilter(params.minPrice || params.price_min);
+  const maxPrice = decimalFilter(params.maxPrice || params.price_max);
   if (minPrice || maxPrice) {
     where.pricePerUnit = {
       ...(minPrice ? { gte: minPrice } : {}),
@@ -120,11 +158,39 @@ export async function listProducts(params: {
     };
   }
 
+  // Handle sorting
+  const sort = params.sort || 'newest';
+  const isValidSort = (s: string): s is SortOption => {
+    return ['price_asc', 'price_desc', 'newest', 'distance'].includes(s);
+  };
+
+  if (!isValidSort(sort)) {
+    throw new ApiError(
+      400,
+      'Invalid sort value',
+      `Invalid sort value: must be one of price_asc, price_desc, newest, distance. Got: ${sort}`
+    );
+  }
+
+  // Distance sorting requires lat/lng
+  if (sort === 'distance' && (!params.lat || !params.lng)) {
+    throw new ApiError(400, 'Invalid parameters', 'Distance sort requires lat and lng');
+  }
+
+  const orderBy: Prisma.ProductOrderByWithRelationInput =
+    sort === 'price_asc'
+      ? { pricePerUnit: 'asc' }
+      : sort === 'price_desc'
+        ? { pricePerUnit: 'desc' }
+        : sort === 'distance'
+          ? { createdAt: 'asc' } // Fallback: will compute actual distance in app
+          : { createdAt: 'desc' }; // newest
+
   const [total, products] = await prisma.$transaction([
     prisma.product.count({ where }),
     prisma.product.findMany({
       where,
-      orderBy: { createdAt: 'desc' },
+      orderBy,
       take: pageSize,
       skip: (page - 1) * pageSize,
     }),
@@ -177,23 +243,247 @@ export async function getProductGraphData(productId: string): Promise<ProductGra
   } as ProductGraphData;
 }
 
-export async function createProduct(farmerWallet: string, input: ProductWriteInput): Promise<ProductDto> {
-  if (!input.name || !input.price_per_unit || !input.currency || !input.unit) {
-    throw new ApiError(400, 'Bad Request', 'name, price_per_unit, currency, and unit are required');
+const ALLOWED_CURRENCIES = new Set(['USDC', 'XLM', 'EURC', 'STRK']);
+const ALLOWED_UNITS = new Set(['kg', 'lb', 'ton', 'bag', 'crate', 'piece', 'liter', 'litre', 'dozen', 'bunch', 'basket', 'g', 'other']);
+const ALLOWED_CATEGORIES = new Set([
+  'Vegetables',
+  'Fruits',
+  'Grains',
+  'Tubers',
+  'Legumes',
+  'Livestock',
+  'Dairy',
+  'Poultry',
+  'Spices',
+  'Herbs',
+  'Nuts',
+  'Seeds',
+  'Oilseeds',
+  'Fibers',
+  'Other',
+]);
+
+const PRICE_MAX = new Prisma.Decimal('999999999999.999999'); // Decimal(18,6)
+const STOCK_MAX = new Prisma.Decimal('99999999.99'); // Decimal(10,2)
+
+function parseDecimalField(
+  value: unknown,
+  field: string,
+  opts: { min: Prisma.Decimal; max: Prisma.Decimal; maxScale: number; allowZero?: boolean }
+): Prisma.Decimal {
+  if (typeof value !== 'string' && typeof value !== 'number') {
+    throw new ApiError(400, 'Bad Request', `${field} must be a numeric string`);
+  }
+  const raw = String(value).trim();
+  if (!raw || !/^-?\d+(\.\d+)?$/.test(raw)) {
+    throw new ApiError(400, 'Bad Request', `${field} must be a valid decimal number`);
+  }
+  const decimal = new Prisma.Decimal(raw);
+  if (!decimal.isFinite()) {
+    throw new ApiError(400, 'Bad Request', `${field} must be a finite number`);
+  }
+  const isZero = decimal.equals(0);
+  if (decimal.lessThan(0) || (isZero && !opts.allowZero) || (!isZero && decimal.lessThan(opts.min))) {
+    throw new ApiError(
+      400,
+      'Bad Request',
+      `${field} must be ${opts.allowZero ? 'greater than or equal to 0' : 'greater than 0'}`
+    );
+  }
+  if (decimal.greaterThan(opts.max)) {
+    throw new ApiError(400, 'Bad Request', `${field} is out of allowed range`);
+  }
+  const scale = (raw.split('.')[1] ?? '').length;
+  if (scale > opts.maxScale) {
+    throw new ApiError(400, 'Bad Request', `${field} must have at most ${opts.maxScale} decimal places`);
+  }
+  return decimal;
+}
+
+function normalizeOptionalString(value: unknown, field: string, maxLen: number): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== 'string') {
+    throw new ApiError(400, 'Bad Request', `${field} must be a string`);
+  }
+  const trimmed = value.trim();
+  if (trimmed.length > maxLen) {
+    throw new ApiError(400, 'Bad Request', `${field} must be at most ${maxLen} characters`);
+  }
+  return trimmed;
+}
+
+function normalizeRequiredString(value: unknown, field: string, maxLen: number): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new ApiError(400, 'Bad Request', `${field} is required`);
+  }
+  const trimmed = value.trim();
+  if (trimmed.length > maxLen) {
+    throw new ApiError(400, 'Bad Request', `${field} must be at most ${maxLen} characters`);
+  }
+  return trimmed;
+}
+
+function normalizeEnum(value: unknown, field: string, allowed: Set<string>, opts?: { upper?: boolean }): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new ApiError(400, 'Bad Request', `${field} is required`);
+  }
+  const normalized = opts?.upper ? value.trim().toUpperCase() : value.trim();
+  // Case-insensitive match for categories/units; preserve canonical casing where possible.
+  const match = Array.from(allowed).find((a) => a.toLowerCase() === normalized.toLowerCase());
+  if (!match) {
+    throw new ApiError(400, 'Bad Request', `Invalid ${field}: ${value}`);
+  }
+  return opts?.upper ? normalized : match;
+}
+
+function normalizeCreateInput(input: ProductWriteInput) {
+  const name = normalizeRequiredString(input.name, 'name', 200);
+  const currency = normalizeEnum(input.currency, 'currency', ALLOWED_CURRENCIES, { upper: true });
+  const unit = normalizeEnum(input.unit, 'unit', ALLOWED_UNITS);
+  const pricePerUnit = parseDecimalField(input.price_per_unit, 'price_per_unit', {
+    min: new Prisma.Decimal('0.000001'),
+    max: PRICE_MAX,
+    maxScale: 6,
+  });
+  const stockQuantity =
+    input.stock_quantity === undefined || input.stock_quantity === null || input.stock_quantity === ''
+      ? null
+      : parseDecimalField(input.stock_quantity, 'stock_quantity', {
+          min: new Prisma.Decimal('0'),
+          max: STOCK_MAX,
+          maxScale: 2,
+          allowZero: true,
+        });
+
+  const description = normalizeOptionalString(input.description, 'description', 2000);
+  const location = normalizeOptionalString(input.location, 'location', 200);
+  const deliveryWindow = normalizeOptionalString(input.delivery_window, 'delivery_window', 100);
+  const chainNetwork = normalizeOptionalString(input.chain_network, 'chain_network', 100);
+
+  let category: string | null | undefined = undefined;
+  if (input.category !== undefined) {
+    if (input.category === null || (typeof input.category === 'string' && !input.category.trim())) {
+      category = null;
+    } else {
+      category = normalizeEnum(input.category, 'category', ALLOWED_CATEGORIES);
+    }
+  }
+
+  if (input.is_available !== undefined && typeof input.is_available !== 'boolean') {
+    throw new ApiError(400, 'Bad Request', 'is_available must be a boolean');
+  }
+
+  return {
+    name,
+    description: description ?? null,
+    category: category ?? null,
+    pricePerUnit,
+    currency,
+    unit,
+    stockQuantity,
+    location: (location as string | null | undefined) ?? null,
+    chainNetwork: (chainNetwork as string | null | undefined) ?? 'stellar:pubnet',
+    deliveryWindow: (deliveryWindow as string | null | undefined) ?? null,
+    isAvailable: input.is_available ?? true,
+  };
+}
+
+function normalizeUpdateInput(input: ProductWriteInput): Prisma.ProductUpdateInput {
+  const data: Prisma.ProductUpdateInput = {};
+
+  if (input.name !== undefined) data.name = normalizeRequiredString(input.name, 'name', 200);
+  if (input.description !== undefined) {
+    const v = normalizeOptionalString(input.description, 'description', 2000);
+    data.description = v === undefined ? undefined : v;
+  }
+  if (input.category !== undefined) {
+    if (input.category === null || (typeof input.category === 'string' && !input.category.trim())) {
+      data.category = null;
+    } else {
+      data.category = normalizeEnum(input.category, 'category', ALLOWED_CATEGORIES);
+    }
+  }
+  if (input.price_per_unit !== undefined) {
+    data.pricePerUnit = parseDecimalField(input.price_per_unit, 'price_per_unit', {
+      min: new Prisma.Decimal('0.000001'),
+      max: PRICE_MAX,
+      maxScale: 6,
+    });
+  }
+  if (input.currency !== undefined) {
+    data.currency = normalizeEnum(input.currency, 'currency', ALLOWED_CURRENCIES, { upper: true });
+  }
+  if (input.unit !== undefined) {
+    data.unit = normalizeEnum(input.unit, 'unit', ALLOWED_UNITS);
+  }
+  if (input.stock_quantity !== undefined) {
+    data.stockQuantity =
+      input.stock_quantity === null || input.stock_quantity === ''
+        ? null
+        : parseDecimalField(input.stock_quantity, 'stock_quantity', {
+            min: new Prisma.Decimal('0'),
+            max: STOCK_MAX,
+            maxScale: 2,
+            allowZero: true,
+          });
+  }
+  if (input.location !== undefined) {
+    const v = normalizeOptionalString(input.location, 'location', 200);
+    data.location = v === undefined ? undefined : v;
+  }
+  if (input.chain_network !== undefined) {
+    const v = normalizeOptionalString(input.chain_network, 'chain_network', 100);
+    data.chainNetwork = v === undefined ? undefined : v;
+  }
+  if (input.delivery_window !== undefined) {
+    const v = normalizeOptionalString(input.delivery_window, 'delivery_window', 100);
+    data.deliveryWindow = v === undefined ? undefined : v;
+  }
+  if (input.is_available !== undefined) {
+    if (typeof input.is_available !== 'boolean') {
+      throw new ApiError(400, 'Bad Request', 'is_available must be a boolean');
+    }
+    data.isAvailable = input.is_available;
+  }
+
+  return data;
+}
+
+export async function createProduct(
+  farmerWallet: string,
+  input: ProductWriteInput
+): Promise<ProductDto> {
+  const normalized = normalizeCreateInput(input);
+
+  // Issue #1128: Enforce farmer/seller role. Profile roles are persisted
+  // upper-cased ("FARMER"), so compare case-insensitively.
+  const profile = await prisma.profile.findUnique({
+    where: { walletAddress: farmerWallet.toLowerCase() },
+  });
+  const profileRole = profile?.role.trim().toUpperCase();
+  if (profile && profileRole !== 'FARMER' && profileRole !== 'SELLER') {
+    throw new ApiError(
+      403,
+      'Forbidden',
+      'Only users with farmer or seller role can create products'
+    );
   }
 
   const product = await prisma.product.create({
     data: {
       farmerWallet: farmerWallet.toLowerCase(),
-      name: input.name,
-      description: input.description ?? null,
-      category: input.category ?? null,
-      pricePerUnit: new Prisma.Decimal(input.price_per_unit),
-      currency: input.currency,
-      unit: input.unit,
-      stockQuantity: input.stock_quantity ? new Prisma.Decimal(input.stock_quantity) : null,
-      location: input.location ?? null,
-      isAvailable: input.is_available ?? true,
+      name: normalized.name,
+      description: normalized.description,
+      category: normalized.category,
+      pricePerUnit: normalized.pricePerUnit,
+      currency: normalized.currency,
+      unit: normalized.unit,
+      stockQuantity: normalized.stockQuantity,
+      location: normalized.location,
+      chainNetwork: normalized.chainNetwork,
+      deliveryWindow: normalized.deliveryWindow,
+      isAvailable: normalized.isAvailable,
     },
   });
   const result = toProductDto(product);
@@ -201,27 +491,34 @@ export async function createProduct(farmerWallet: string, input: ProductWriteInp
   return result;
 }
 
-export async function updateProduct(productId: string, farmerWallet: string, input: ProductWriteInput): Promise<ProductDto> {
+export async function updateProduct(
+  productId: string,
+  farmerWallet: string,
+  input: ProductWriteInput
+): Promise<ProductDto> {
   const existing = await prisma.product.findUnique({ where: { id: productId } });
   if (!existing) throw new ApiError(404, 'Not Found', 'Product not found');
   if (existing.farmerWallet.toLowerCase() !== farmerWallet.toLowerCase()) {
     throw new ApiError(403, 'Forbidden', 'You do not own this product');
   }
 
-  const data: Prisma.ProductUpdateInput = {};
-  if (input.name !== undefined) data.name = input.name;
-  if (input.description !== undefined) data.description = input.description;
-  if (input.category !== undefined) data.category = input.category;
-  if (input.price_per_unit !== undefined) data.pricePerUnit = new Prisma.Decimal(input.price_per_unit);
-  if (input.currency !== undefined) data.currency = input.currency;
-  if (input.unit !== undefined) data.unit = input.unit;
-  if (input.stock_quantity !== undefined) {
-    data.stockQuantity = input.stock_quantity === null ? null : new Prisma.Decimal(input.stock_quantity);
+  // Issue #1128: Enforce farmer/seller role. Profile roles are persisted
+  // upper-cased ("FARMER"), so compare case-insensitively.
+  const profile = await prisma.profile.findUnique({
+    where: { walletAddress: farmerWallet.toLowerCase() },
+  });
+  const profileRole = profile?.role.trim().toUpperCase();
+  if (profile && profileRole !== 'FARMER' && profileRole !== 'SELLER') {
+    throw new ApiError(
+      403,
+      'Forbidden',
+      'Only users with farmer or seller role can update products'
+    );
   }
-  if (input.location !== undefined) data.location = input.location;
-  if (input.is_available !== undefined) data.isAvailable = input.is_available;
 
-  if (Object.keys(data).length === 0) throw new ApiError(400, 'Bad Request', 'No fields provided to update');
+  const data = normalizeUpdateInput(input);
+  if (Object.keys(data).length === 0)
+    throw new ApiError(400, 'Bad Request', 'No fields provided to update');
   const product = await prisma.product.update({ where: { id: productId }, data });
   const result = toProductDto(product);
   emitProductEvent('product:updated', result);
@@ -273,7 +570,7 @@ export function computeSuggestedPrice(prices: number[]): number | null {
  */
 export async function getSuggestedPrice(
   productId: string,
-  farmerWallet: string,
+  farmerWallet: string
 ): Promise<SuggestedPriceResult> {
   const product = await prisma.product.findUnique({ where: { id: productId } });
   if (!product) throw new ApiError(404, 'Not Found', 'Product not found');

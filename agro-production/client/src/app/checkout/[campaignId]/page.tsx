@@ -11,15 +11,18 @@ import { signAndSubmitTransaction } from "@/lib/signTransaction";
 import { parseXlmToStroops, validateStellarAddress, sanitizeString } from "@/lib/validation";
 import { trackOrderPlaced } from "@/lib/analytics";
 import { classifyError, logErrorWithContext } from "@/lib/errorHandling";
+import { useWalletNetworkGuard } from "@/hooks/useWalletNetworkGuard";
 import { ButtonSpinner } from "@/components/Skeletons";
 import TransactionProgress from "@/components/TransactionProgress";
-import { idleMachine, advanceMachine } from "@/types/transaction";
-import type { TxMachineState } from "@/types/transaction";
+import { idleMachine, advanceMachine, type TxMachineState } from "@/types/transaction";
 import type { CampaignDetail, Order } from "@/types";
 
 export default function CheckoutPage() {
   const { campaignId } = useParams<{ campaignId: string }>();
   const { address, connected, connect, loading: walletLoading } = useWallet();
+  // Placing an escrow order is a signed transaction (#1087): it never starts
+  // while the wallet network is wrong or cannot be verified.
+  const networkGuard = useWalletNetworkGuard();
   const [campaign, setCampaign] = useState<CampaignDetail | null>(null);
   const [campaignLoading, setCampaignLoading] = useState(true);
   const [campaignError, setCampaignError] = useState<string | null>(null);
@@ -49,7 +52,9 @@ export default function CheckoutPage() {
   const amountStroops = amountResult.valid ? amountResult.stroops : 0n;
   const isIdle = tx.phase === "idle" || tx.phase === "failed";
   const isInFlight = tx.phase === "recording" || tx.phase === "signing" || tx.phase === "submitting" || tx.phase === "confirming";
-  const canSubmit = Boolean(connected && campaign && amountResult.valid && isIdle && !amountError);
+  const canSubmit = Boolean(
+    connected && campaign && amountResult.valid && isIdle && !amountError && !networkGuard.blocked,
+  );
 
   function handleAmountChange(value: string) {
     setAmountXlm(value);
@@ -62,7 +67,7 @@ export default function CheckoutPage() {
   }
 
   async function handleCheckout() {
-    if (!address || !campaign || !canSubmit) return;
+    if (!address || !campaign || !canSubmit || networkGuard.blocked) return;
 
     const addrResult = validateStellarAddress(address);
     if (!addrResult.valid) {
@@ -91,13 +96,55 @@ export default function CheckoutPage() {
       return;
     }
 
+    let order: Order;
+    try {
+      // Register the intent before broadcasting so the indexer can reconcile
+      // the eventual order.created event even when indexing is very fast.
+      order = await createOrder({
+        buyerAddress: addrResult.sanitized,
+        campaignId: sanitizeString(campaign.id),
+        amount: String(amountStroops),
+      });
+      setCreatedOrder(order);
+    } catch (err) {
+      const classified = classifyError(err, "recordOrderIntent");
+      logErrorWithContext(err, {
+        feature: "checkout",
+        action: "recordOrderIntent",
+        campaignId: campaign.id,
+        buyerAddress: addrResult.sanitized,
+        amountStroops: String(amountStroops),
+        category: classified.category,
+      });
+      setTx(advanceMachine(current, "failed", { error: classified.actionableMessage }));
+      return;
+    }
+
     // Step 2 — sign
     current = advanceMachine(current, "signing");
     setTx(current);
 
+    let reconciliationError: string | null = null;
     const result = await signAndSubmitTransaction(builtResult.data, undefined, {
       intent: `create_order:${campaign.onChainId}:${addrResult.sanitized}:${amountStroops}`,
+      onSubmitted: async (txHash) => {
+        try {
+          await updateOrderWithTxHash(order.id, txHash);
+        } catch (err) {
+          reconciliationError =
+            `The transaction hash (${txHash}) could not be linked to the order. Check your orders before retrying.`;
+          logErrorWithContext(err, {
+            feature: "checkout",
+            action: "updateOrderTxHash",
+            orderId: order.id,
+            txHash,
+          });
+        }
+      },
     });
+
+    current = advanceMachine(current, "submitting");
+    setTx(current);
 
     if (result.outcome === "pending") {
       // Submitted but not confirmed within the poll window — NOT failed. Show it
@@ -106,7 +153,7 @@ export default function CheckoutPage() {
       setTx(
         advanceMachine(current, "pending", {
           txHash: result.txHash,
-          error:
+          error: reconciliationError ??
             result.error ??
             "Your order was submitted and is awaiting confirmation. Do not submit again.",
         }),
@@ -126,53 +173,27 @@ export default function CheckoutPage() {
         status: result.status,
         category: classified.category,
       });
-      setTx(advanceMachine(current, "failed", { error: classified.actionableMessage }));
+      setTx(
+        advanceMachine(current, "failed", {
+          error: reconciliationError
+            ? `${classified.actionableMessage} ${reconciliationError}`
+            : classified.actionableMessage,
+        }),
+      );
       return;
     }
-
-    // Step 3 — submit
-    current = advanceMachine(current, "submitting");
-    setTx(current);
 
     // Step 4 — confirm (immediate for Stellar test network)
     current = advanceMachine(current, "confirming");
     setTx(current);
 
-    // Step 5 — record off-chain after confirmation
-    let order: Order;
-    try {
-      order = await createOrder({
-        buyerAddress: addrResult.sanitized,
-        campaignId: sanitizeString(campaign.id),
-        amount: String(amountStroops),
-      });
-      setCreatedOrder(order);
-
-      // Update order with transaction hash
-      if (result.txHash) {
-        try {
-          await updateOrderWithTxHash(order.id, result.txHash);
-        } catch (err) {
-          logErrorWithContext(err, {
-            feature: "checkout",
-            action: "updateOrderTxHash",
-            orderId: order.id,
-            txHash: result.txHash,
-          });
-        }
-      }
-    } catch (err) {
-      const classified = classifyError(err, "recordOrder");
-      logErrorWithContext(err, {
-        feature: "checkout",
-        action: "recordOrder",
-        campaignId: campaign.id,
-        buyerAddress: addrResult.sanitized,
-        amountStroops: String(amountStroops),
-        txHash: result.txHash,
-        category: classified.category,
-      });
-      setTx(advanceMachine(current, "failed", { error: classified.actionableMessage }));
+    if (reconciliationError) {
+      setTx(
+        advanceMachine(current, "failed", {
+          txHash: result.txHash,
+          error: `The order transaction was confirmed, but ${reconciliationError}`,
+        }),
+      );
       return;
     }
 
@@ -303,14 +324,32 @@ export default function CheckoutPage() {
 
           {/* Submit button — visible only when idle or failed */}
           {isIdle && tx.phase !== "success" && (
-            <button
-              onClick={() => void handleCheckout()}
-              disabled={!canSubmit}
-              aria-label={amountError ? `Cannot place order: ${amountError}` : "Place escrow order"}
-              className="w-full bg-primary-600 text-white py-3 rounded-xl font-semibold text-sm hover:bg-primary-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
-            >
-              Place Escrow Order
-            </button>
+            <>
+              {networkGuard.blocked && networkGuard.reason && (
+                <p
+                  id="checkout-network-guard"
+                  className="text-sm text-error border border-red-200 bg-red-50 rounded-xl p-4"
+                  role="alert"
+                >
+                  {networkGuard.reason}
+                </p>
+              )}
+              <button
+                onClick={() => void handleCheckout()}
+                disabled={!canSubmit}
+                aria-label={
+                  networkGuard.blocked
+                    ? "Placing an order is blocked: switch your wallet network"
+                    : amountError
+                      ? `Cannot place order: ${amountError}`
+                      : "Place escrow order"
+                }
+                aria-describedby={networkGuard.blocked ? "checkout-network-guard" : undefined}
+                className="w-full bg-primary-600 text-white py-3 rounded-xl font-semibold text-sm hover:bg-primary-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+              >
+                Place Escrow Order
+              </button>
+            </>
           )}
 
           {/* In-flight status label */}

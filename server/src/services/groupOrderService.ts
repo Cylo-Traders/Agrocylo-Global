@@ -1,8 +1,14 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '../config/database.js';
+import logger from '../config/logger.js';
 import { ApiError } from '../http/errors.js';
 import { NotificationEventType } from '../enums/notificationEventType.js';
 import { NotificationService } from './notificationService.js';
+import {
+  confirmGroupOrderBatchOnChain,
+  isValidChainTxHash,
+  submitGroupOrderBatchOnChain,
+} from './groupOrderChainService.js';
 
 export interface GroupOrderContributionDto {
   id: string;
@@ -147,78 +153,347 @@ function uniqueWallets(groupOrder: {
   );
 }
 
-function buildBatchTxHash(groupOrderId: string): string {
-  return `group-batch:${groupOrderId}:${Date.now().toString(36)}`;
+function computeContributionAmount(quantity: unknown, unitPrice: unknown): string {
+  const q = Number.parseFloat(String(quantity ?? '0'));
+  const p = Number.parseFloat(String(unitPrice ?? '0'));
+  if (!Number.isFinite(q) || !Number.isFinite(p) || q <= 0 || p <= 0) {
+    return String(quantity ?? '0');
+  }
+  return (q * p).toFixed(7).replace(/\.?0+$/, '');
 }
 
-async function submitGroupOrderBatch(groupOrderId: string) {
-  const batchTxHash = buildBatchTxHash(groupOrderId);
+async function persistConfirmedContributions(
+  tx: Prisma.TransactionClient,
+  current: {
+    id: string;
+    farmerWallet: string;
+    productId: string;
+    contributions: Array<{
+      id: string;
+      buyerWallet: string;
+      quantity: Prisma.Decimal | { toString(): string };
+      currency: string;
+      status: string;
+      orderIdOnChain: string | null;
+    }>;
+  },
+  orderIdsByContribution: Record<string, string>,
+  verifiedTxHash: string | null
+): Promise<string[]> {
   const orderIds: string[] = [];
 
-  const groupOrder = await prisma.$transaction(async (tx) => {
-    const claimed = await tx.groupOrder.updateMany({
-      where: { id: groupOrderId, status: GROUP_ORDER_STATUSES.finalizing, batchTxHash: null },
-      data: { status: GROUP_ORDER_STATUSES.fulfilling },
-    });
-    if (claimed.count === 0) return null;
+  for (const contribution of current.contributions) {
+    if (contribution.status === GROUP_ORDER_STATUSES.cancelled) continue;
+    if (contribution.orderIdOnChain) {
+      orderIds.push(contribution.orderIdOnChain);
+      continue;
+    }
 
-    const current = await tx.groupOrder.findUnique({
-      where: { id: groupOrderId },
-      include: { contributions: true },
-    });
-    if (!current) throw new ApiError(404, 'Not Found', 'Group order not found');
+    const orderIdOnChain = orderIdsByContribution[contribution.id];
+    if (!orderIdOnChain) continue;
 
-    for (const contribution of current.contributions) {
-      const order = await tx.order.create({
+    const existingOrder =
+      typeof tx.order?.findUnique === 'function'
+        ? await tx.order.findUnique({ where: { orderIdOnChain } })
+        : null;
+
+    if (!existingOrder) {
+      await tx.order.create({
         data: {
-          orderIdOnChain: `${current.id}:${contribution.id}`,
+          orderIdOnChain,
           buyerAddress: contribution.buyerWallet,
           sellerAddress: current.farmerWallet,
           amount: contribution.quantity.toString(),
           token: contribution.currency,
           status: 'PENDING',
           productId: current.productId,
-          txHash: batchTxHash,
-        },
-      });
-
-      orderIds.push(order.orderIdOnChain);
-
-      await tx.groupOrderContribution.updateMany({
-        where: { id: contribution.id },
-        data: {
-          status: GROUP_ORDER_STATUSES.fulfilled,
-          orderIdOnChain: order.orderIdOnChain,
+          txHash: verifiedTxHash,
         },
       });
     }
 
+    orderIds.push(orderIdOnChain);
+
+    await tx.groupOrderContribution.updateMany({
+      where: { id: contribution.id, orderIdOnChain: null },
+      data: {
+        status: GROUP_ORDER_STATUSES.fulfilled,
+        orderIdOnChain,
+      },
+    });
+  }
+
+  return orderIds;
+}
+
+export type GroupOrderConfirmationStatus =
+  | 'confirmed'
+  | 'pending_confirmation'
+  | 'pending_submission'
+  | 'failed';
+
+export async function submitGroupOrderBatch(
+  groupOrderId: string,
+  options?: { txHash?: string; signedXdr?: string }
+): Promise<{
+  batchTxHash: string | null;
+  orderIds: string[];
+  confirmationStatus: GroupOrderConfirmationStatus;
+  error?: string;
+} | null> {
+  const initial = await prisma.groupOrder.findUnique({
+    where: { id: groupOrderId },
+    include: { contributions: true },
+  });
+  if (!initial) return null;
+
+  if (initial.status === GROUP_ORDER_STATUSES.fulfilled) {
+    return {
+      batchTxHash: initial.batchTxHash,
+      orderIds: initial.contributions
+        .map((c) => c.orderIdOnChain)
+        .filter((id): id is string => Boolean(id)),
+      confirmationStatus: 'confirmed',
+    };
+  }
+
+  if (
+    initial.status !== GROUP_ORDER_STATUSES.finalizing &&
+    initial.status !== GROUP_ORDER_STATUSES.fulfilling
+  ) {
+    return null;
+  }
+
+  const candidateTxHash = options?.txHash?.trim() || initial.batchTxHash;
+  let claimedLock = false;
+
+  if (!candidateTxHash) {
+    if (initial.status !== GROUP_ORDER_STATUSES.finalizing) {
+      // Reclaim if fulfilling without a tx hash.
+      const reclaimed = await prisma.groupOrder.updateMany({
+        where: { id: groupOrderId, status: GROUP_ORDER_STATUSES.fulfilling, batchTxHash: null },
+        data: { status: GROUP_ORDER_STATUSES.fulfilling },
+      });
+      if (reclaimed.count === 0) return null;
+    } else {
+      const claimed = await prisma.groupOrder.updateMany({
+        where: { id: groupOrderId, status: GROUP_ORDER_STATUSES.finalizing, batchTxHash: null },
+        data: { status: GROUP_ORDER_STATUSES.fulfilling },
+      });
+      if (claimed.count === 0) return null;
+    }
+    claimedLock = true;
+  } else if (!isValidChainTxHash(candidateTxHash)) {
+    await prisma.groupOrder.updateMany({
+      where: {
+        id: groupOrderId,
+        status: { in: [GROUP_ORDER_STATUSES.fulfilling, GROUP_ORDER_STATUSES.finalizing] },
+      },
+      data: { status: GROUP_ORDER_STATUSES.finalizing, batchTxHash: null, fulfilledAt: null },
+    });
+    return {
+      batchTxHash: null,
+      orderIds: [],
+      confirmationStatus: 'failed',
+      error: `Non-verifiable batchTxHash "${candidateTxHash}" cleared for retry`,
+    };
+  }
+
+  const current = await prisma.groupOrder.findUnique({
+    where: { id: groupOrderId },
+    include: { contributions: true },
+  });
+  if (!current) return null;
+
+  const activeContributions = current.contributions.filter(
+    (c) => c.status !== GROUP_ORDER_STATUSES.cancelled
+  );
+  const pendingTargets = activeContributions
+    .filter((c) => !c.orderIdOnChain)
+    .map((c) => ({
+      contributionId: c.id,
+      buyerWallet: c.buyerWallet,
+      amount: computeContributionAmount(c.quantity, c.unitPrice),
+      orderIdOnChain: c.orderIdOnChain,
+    }));
+
+  const chainResult = candidateTxHash
+    ? await confirmGroupOrderBatchOnChain(candidateTxHash, pendingTargets)
+    : await submitGroupOrderBatchOnChain({
+        groupOrderId: current.id,
+        farmerWallet: current.farmerWallet,
+        currency: current.currency,
+        contributions: pendingTargets,
+        signedXdr: options?.signedXdr,
+      });
+
+  const resolvedTxHash = chainResult.txHash ?? candidateTxHash ?? null;
+
+  if (chainResult.status === 'UNCONFIGURED' || chainResult.status === 'FAILED') {
+    const partialOrderIds =
+      Object.keys(chainResult.orderIdsByContribution).length > 0
+        ? await prisma.$transaction((tx) =>
+            persistConfirmedContributions(
+              tx,
+              current,
+              chainResult.orderIdsByContribution,
+              resolvedTxHash
+            )
+          )
+        : [];
+
+    if (claimedLock || candidateTxHash) {
+      await prisma.groupOrder.updateMany({
+        where: {
+          id: current.id,
+          status: { in: [GROUP_ORDER_STATUSES.fulfilling, GROUP_ORDER_STATUSES.finalizing] },
+        },
+        data: {
+          status: GROUP_ORDER_STATUSES.finalizing,
+          batchTxHash: null,
+          fulfilledAt: null,
+        },
+      });
+    }
+
+    return {
+      batchTxHash: null,
+      orderIds: partialOrderIds,
+      confirmationStatus: chainResult.status === 'UNCONFIGURED' ? 'pending_submission' : 'failed',
+      error: chainResult.error,
+    };
+  }
+
+  if (chainResult.status === 'PENDING_CONFIRMATION') {
+    const partialOrderIds = await prisma.$transaction(async (tx) => {
+      const saved =
+        Object.keys(chainResult.orderIdsByContribution).length > 0
+          ? await persistConfirmedContributions(
+              tx,
+              current,
+              chainResult.orderIdsByContribution,
+              resolvedTxHash
+            )
+          : [];
+      await tx.groupOrder.updateMany({
+        where: {
+          id: current.id,
+          status: { in: [GROUP_ORDER_STATUSES.finalizing, GROUP_ORDER_STATUSES.fulfilling] },
+        },
+        data: {
+          status: GROUP_ORDER_STATUSES.fulfilling,
+          batchTxHash: resolvedTxHash,
+          fulfilledAt: null,
+        },
+      });
+      return saved;
+    });
+
+    return {
+      batchTxHash: resolvedTxHash,
+      orderIds: partialOrderIds,
+      confirmationStatus: 'pending_confirmation',
+    };
+  }
+
+  // Confirmed on chain — finalize orders and mark group order fulfilled atomically.
+  const orderIds = await prisma.$transaction(async (tx) => {
+    const saved = await persistConfirmedContributions(
+      tx,
+      current,
+      chainResult.orderIdsByContribution,
+      resolvedTxHash
+    );
     await tx.groupOrder.update({
       where: { id: current.id },
       data: {
         status: GROUP_ORDER_STATUSES.fulfilled,
-        batchTxHash,
+        batchTxHash: resolvedTxHash,
         fulfilledAt: new Date(),
       },
     });
-    return current;
+    return saved;
   });
 
-  if (!groupOrder) return null;
-
   await Promise.allSettled(
-    uniqueWallets(groupOrder).map((wallet) =>
-      NotificationService.notify({
-        walletAddress: wallet,
-        type: NotificationEventType.GROUP_ORDER_FUNDED,
-        orderId: groupOrder.id,
-        amount: groupOrder.committedQuantity.toString(),
-        token: groupOrder.currency,
+    uniqueWallets(current).map((wallet) =>
+      Promise.resolve(
+        NotificationService.notify({
+          walletAddress: wallet,
+          type: NotificationEventType.GROUP_ORDER_FUNDED,
+          orderId: current.id,
+          amount: current.committedQuantity.toString(),
+          token: current.currency,
+        })
+      ).catch((err) => {
+        logger.warn('[GroupOrder] Failed to deliver funded notification', {
+          groupOrderId: current.id,
+          wallet,
+          error: err instanceof Error ? err.message : String(err),
+        });
       })
     )
   );
 
-  return { batchTxHash, orderIds };
+  return { batchTxHash: resolvedTxHash, orderIds, confirmationStatus: 'confirmed' };
+}
+
+export async function reconcileGroupOrderBatch(
+  groupOrderId: string,
+  walletAddress: string,
+  options?: { txHash?: string; signedXdr?: string }
+): Promise<
+  GroupOrderDto & {
+    confirmationStatus: GroupOrderConfirmationStatus;
+    batchTxHash: string | null;
+    submittedOrders: string[];
+  }
+> {
+  const existing = await prisma.groupOrder.findUnique({
+    where: { id: groupOrderId },
+    include: { contributions: true },
+  });
+  if (!existing) {
+    throw new ApiError(404, 'Not Found', 'Group order not found');
+  }
+
+  const normalized = walletAddress.toLowerCase();
+  const isParticipant =
+    existing.farmerWallet.toLowerCase() === normalized ||
+    existing.contributions.some((c) => c.buyerWallet.toLowerCase() === normalized);
+  if (!isParticipant) {
+    throw new ApiError(403, 'Forbidden', 'You do not have access to reconcile this group order');
+  }
+
+  if (
+    existing.status !== GROUP_ORDER_STATUSES.finalizing &&
+    existing.status !== GROUP_ORDER_STATUSES.fulfilling &&
+    existing.status !== GROUP_ORDER_STATUSES.fulfilled
+  ) {
+    throw new ApiError(
+      409,
+      'Conflict',
+      `Group order in status ${existing.status} cannot be reconciled on chain`
+    );
+  }
+
+  const submission = await submitGroupOrderBatch(groupOrderId, options);
+  const refreshed = await prisma.groupOrder.findUnique({
+    where: { id: groupOrderId },
+    include: { contributions: true },
+  });
+  if (!refreshed) {
+    throw new ApiError(404, 'Not Found', 'Group order not found');
+  }
+
+  return {
+    ...toGroupOrderDto(refreshed),
+    batchTxHash: submission?.batchTxHash ?? refreshed.batchTxHash,
+    confirmationStatus:
+      submission?.confirmationStatus ??
+      (refreshed.status === GROUP_ORDER_STATUSES.fulfilled ? 'confirmed' : 'pending_submission'),
+    submittedOrders: submission?.orderIds ?? [],
+  };
 }
 
 export async function createOrJoinGroupOrder(input: GroupOrderIntentInput): Promise<
@@ -226,6 +501,7 @@ export async function createOrJoinGroupOrder(input: GroupOrderIntentInput): Prom
     thresholdReached: boolean;
     batchTxHash: string | null;
     submittedOrders: string[];
+    confirmationStatus?: GroupOrderConfirmationStatus;
   }
 > {
   if (!input.productId) {
@@ -258,6 +534,11 @@ export async function createOrJoinGroupOrder(input: GroupOrderIntentInput): Prom
   const windowEndsAt = new Date(now.getTime() + windowMinutes * 60_000);
 
   const result = await prisma.$transaction(async (tx) => {
+    // security-guardrails-allow: $queryRaw
+    // Approved mechanism: pg_advisory_xact_lock serializes concurrent joins for the
+    // same product so we never create duplicate active pools. This is a parameterized
+    // Prisma.sql call (no string interpolation of user input) and is explicitly
+    // allowlisted via the pragma above rather than broadening the guardrail regex.
     await tx.$queryRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${product.id})::bigint)`);
     const activePool = await tx.groupOrder.findFirst({
       where: {
@@ -351,6 +632,9 @@ export async function createOrJoinGroupOrder(input: GroupOrderIntentInput): Prom
     thresholdReached: true,
     batchTxHash: submission?.batchTxHash ?? fulfilled.batchTxHash,
     submittedOrders: submission?.orderIds ?? [],
+    confirmationStatus:
+      submission?.confirmationStatus ??
+      (fulfilled.status === GROUP_ORDER_STATUSES.fulfilled ? 'confirmed' : 'pending_submission'),
   };
 }
 
@@ -417,12 +701,21 @@ export async function expireGroupOrders(now = new Date()): Promise<GroupOrderDto
 
 export async function finalizeReadyGroupOrders(): Promise<void> {
   const ready = await prisma.groupOrder.findMany({
-    where: { status: GROUP_ORDER_STATUSES.finalizing },
+    where: {
+      status: { in: [GROUP_ORDER_STATUSES.finalizing, GROUP_ORDER_STATUSES.fulfilling] },
+    },
     select: { id: true },
     take: 50,
   });
   for (const order of ready) {
-    await submitGroupOrderBatch(order.id);
+    try {
+      await submitGroupOrderBatch(order.id);
+    } catch (error) {
+      logger.error('[GroupOrder] Failed to process group order settlement/confirmation', {
+        groupOrderId: order.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 }
 

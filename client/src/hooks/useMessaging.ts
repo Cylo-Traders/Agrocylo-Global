@@ -1,7 +1,9 @@
 "use client";
 
 import { useState, useEffect, useCallback, useRef } from 'react';
-import type { Message, Conversation, TypingIndicator } from '../types/messaging';
+import { normalizeParticipantId, type Message, type Conversation } from '../types/messaging';
+import { getAccessToken, AUTH_TOKEN_CHANGED_EVENT } from '../lib/authToken';
+import { useWallet } from './useWallet';
 import {
   messagingSocket,
   fetchConversations,
@@ -13,20 +15,31 @@ import {
   markAsRead,
   searchMessages,
   sendTypingIndicator,
+  type MessagingConnectionState,
 } from '../services/messagingService';
 
 export function useMessaging(conversationId?: string) {
+  const { address, authenticated } = useWallet();
+  const currentUserId = address ? normalizeParticipantId(address) : '';
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [isLoadingConversations, setIsLoadingConversations] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [typingUsers, setTypingUsers] = useState<Set<string>>(new Set());
-  const [error, setError] = useState<string | null>(null);
+  const [conversationsError, setConversationsError] = useState<string | null>(null);
+  const [messagesError, setMessagesError] = useState<string | null>(null);
+  const [connectionState, setConnectionState] = useState<MessagingConnectionState>(() =>
+    typeof messagingSocket.getConnectionState === 'function'
+      ? messagingSocket.getConnectionState()
+      : 'disconnected',
+  );
   const cursorRef = useRef<string | undefined>(undefined);
   const typingTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const isLoadingRef = useRef(false);
   const activeConversationIdRef = useRef<string | undefined>(conversationId);
   const requestIdRef = useRef(0);
+  const conversationsRef = useRef<Conversation[]>([]);
 
   // Keep active id in sync without causing re-renders
   useEffect(() => {
@@ -38,41 +51,164 @@ export function useMessaging(conversationId?: string) {
     isLoadingRef.current = isLoading;
   }, [isLoading]);
 
+  useEffect(() => {
+    conversationsRef.current = conversations;
+  }, [conversations]);
+
+  const clearUnread = useCallback((targetConversationId: string) => {
+    setConversations(prev => {
+      if (!prev.some(c => c.id === targetConversationId && c.unreadCount !== 0)) return prev;
+      return prev.map(c => (c.id === targetConversationId ? { ...c, unreadCount: 0 } : c));
+    });
+  }, []);
+
+  // Mark the conversation read for the authenticated participant, and clear its
+  // inbox badge once the server has recorded the new read position.
+  const markConversationRead = useCallback((targetConversationId: string) => {
+    void markAsRead(targetConversationId)
+      .then(() => clearUnread(targetConversationId))
+      .catch(() => {});
+  }, [clearUnread]);
+
   const loadConversations = useCallback(async () => {
+    if (!authenticated || !address) {
+      setConversations([]);
+      setConversationsError(null);
+      setIsLoadingConversations(false);
+      return;
+    }
+    setIsLoadingConversations(true);
+    setConversationsError(null);
     try {
       const data = await fetchConversations();
-      setConversations(data);
+      // The open thread is being read right now, so it never shows a badge.
+      const activeId = activeConversationIdRef.current;
+      setConversations(
+        activeId ? data.map(c => (c.id === activeId ? { ...c, unreadCount: 0 } : c)) : data,
+      );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load conversations');
+      setConversationsError(err instanceof Error ? err.message : 'Failed to load conversations');
+    } finally {
+      setIsLoadingConversations(false);
     }
-  }, []);
+  }, [address, authenticated]);
+
+  useEffect(() => {
+    const syncSocket = () => {
+      const token = getAccessToken();
+      if (authenticated && address && token) messagingSocket.connect(token);
+      else messagingSocket.disconnect();
+    };
+    const unsubscribeState = messagingSocket.on('connection.state', (state) => {
+      if (
+        state === 'disconnected' ||
+        state === 'connecting' ||
+        state === 'connected' ||
+        state === 'reconnecting' ||
+        state === 'failed'
+      ) {
+        setConnectionState(state);
+      }
+    });
+    syncSocket();
+    window.addEventListener(AUTH_TOKEN_CHANGED_EVENT, syncSocket);
+    return () => {
+      window.removeEventListener(AUTH_TOKEN_CHANGED_EVENT, syncSocket);
+      unsubscribeState();
+      messagingSocket.disconnect();
+    };
+  }, [address, authenticated]);
 
   // Load Conversations + socket for conversation list (stable, not dependent on message loading)
   useEffect(() => {
     void loadConversations();
-
-    const unsubNew = messagingSocket.on('new_conversation', (conv: Conversation) => {
-      setConversations(prev => [conv, ...prev]);
-    });
-
-    const unsubUpdate = messagingSocket.on('conversation_updated', (conv: Conversation) => {
-      setConversations(prev => prev.map(c => c.id === conv.id ? conv : c));
-    });
-
-    return () => {
-      unsubNew();
-      unsubUpdate();
-    };
   }, [loadConversations]);
+
+  // Inbox summaries: a message from the other participant bumps that
+  // conversation's unread badge unless it is the one currently open (that view
+  // marks it read). The server only delivers message.received to the
+  // recipient, so each participant's count stays independent.
+  useEffect(() => {
+    if (!authenticated || !address) return;
+    return messagingSocket.on('message.received', (msg: Message) => {
+      if (normalizeParticipantId(msg.senderId) === currentUserId) return;
+      if (!conversationsRef.current.some(c => c.id === msg.conversationId)) {
+        void loadConversations();
+        return;
+      }
+      const isActive = activeConversationIdRef.current === msg.conversationId;
+      setConversations(prev => {
+        const target = prev.find(c => c.id === msg.conversationId);
+        if (!target) return prev;
+        const updated: Conversation = {
+          ...target,
+          lastMessage: msg,
+          updatedAt: msg.createdAt,
+          unreadCount: isActive ? target.unreadCount : target.unreadCount + 1,
+        };
+        return [updated, ...prev.filter(c => c.id !== msg.conversationId)];
+      });
+    });
+  }, [address, authenticated, currentUserId, loadConversations]);
+
+  const loadMessages = useCallback(async (targetConversationId: string, cursor?: string) => {
+    const requestedConversationId = targetConversationId;
+    const requestId = ++requestIdRef.current;
+    isLoadingRef.current = true;
+    setIsLoading(true);
+    setMessagesError(null);
+    try {
+      const { messages: newMessages, nextCursor } = await fetchMessages(
+        requestedConversationId,
+        cursor,
+      );
+      if (activeConversationIdRef.current !== requestedConversationId) return;
+      if (requestId !== requestIdRef.current) return;
+
+      setMessages(prev => {
+        const existingIds = new Set(prev.map(m => m.id));
+        const unique = newMessages.filter(m => !existingIds.has(m.id));
+        if (!cursor || prev.length === 0) {
+          if (prev.length === 0) return unique;
+          const fetchedIds = new Set(newMessages.map(m => m.id));
+          return [...unique, ...prev.filter(m => !fetchedIds.has(m.id))];
+        }
+        return [...unique, ...prev];
+      });
+      cursorRef.current = nextCursor;
+      setHasMore(!!nextCursor);
+    } catch (err) {
+      if (activeConversationIdRef.current === requestedConversationId && requestId === requestIdRef.current) {
+        setMessagesError(err instanceof Error ? err.message : 'Failed to load messages');
+      }
+    } finally {
+      if (requestId === requestIdRef.current && activeConversationIdRef.current === requestedConversationId) {
+        isLoadingRef.current = false;
+        setIsLoading(false);
+      }
+    }
+  }, []);
+
+  // Resynchronize conversations and the open thread after the socket recovers
+  // from a dropped connection so messages missed while offline are fetched.
+  useEffect(() => {
+    if (!authenticated || !address) return;
+    return messagingSocket.on('reconnected', () => {
+      void loadConversations();
+      const activeId = activeConversationIdRef.current;
+      if (activeId) void loadMessages(activeId);
+    });
+  }, [address, authenticated, loadConversations, loadMessages]);
 
   // Conversation-scoped history + subscriptions
   // Resets only when conversation identity changes; stable while loading toggles
   useEffect(() => {
-    if (!conversationId) {
+    if (!conversationId || !authenticated || !address) {
       setMessages([]);
       cursorRef.current = undefined;
       setHasMore(false);
       setTypingUsers(new Set());
+      setMessagesError(null);
       if (typingTimerRef.current) {
         clearTimeout(typingTimerRef.current);
         typingTimerRef.current = undefined;
@@ -85,90 +221,48 @@ export function useMessaging(conversationId?: string) {
     setMessages([]);
     setHasMore(false);
     setTypingUsers(new Set());
-    setError(null);
+    setMessagesError(null);
     if (typingTimerRef.current) {
       clearTimeout(typingTimerRef.current);
       typingTimerRef.current = undefined;
     }
 
     const requestedConversationId = conversationId;
-    const requestedCursor = undefined;
-    const requestId = ++requestIdRef.current;
-    isLoadingRef.current = true;
-    setIsLoading(true);
-    let cancelled = false;
-
-    void (async () => {
-      try {
-        const { messages: newMessages, nextCursor } = await fetchMessages(
-          requestedConversationId,
-          requestedCursor,
-        );
-        if (cancelled) return;
-        // Discard responses from superseded conversations
-        if (activeConversationIdRef.current !== requestedConversationId) return;
-        if (requestId !== requestIdRef.current) return;
-
-        setMessages(prev => {
-          // Merge by ID so HTTP and real-time delivery cannot create duplicates
-          // For initial load prev is [] after reset; handle socket race by deduping
-          const existingIds = new Set(prev.map(m => m.id));
-          const unique = newMessages.filter(m => !existingIds.has(m.id));
-          if (prev.length === 0) return unique;
-          const fetchedIds = new Set(newMessages.map(m => m.id));
-          return [...unique, ...prev.filter(m => !fetchedIds.has(m.id))];
-        });
-        cursorRef.current = nextCursor;
-        setHasMore(!!nextCursor);
-      } catch (err) {
-        if (!cancelled && activeConversationIdRef.current === requestedConversationId && requestId === requestIdRef.current) {
-          setError(err instanceof Error ? err.message : 'Failed to load messages');
-        }
-      } finally {
-        if (!cancelled && requestId === requestIdRef.current && activeConversationIdRef.current === requestedConversationId) {
-          isLoadingRef.current = false;
-          setIsLoading(false);
-        }
-      }
-    })();
+    void loadMessages(requestedConversationId);
 
     // Handle mark-as-read failures without unhandled promises
-    void markAsRead(requestedConversationId).catch(() => {});
+    markConversationRead(requestedConversationId);
 
-    const unsubMessage = messagingSocket.on('new_message', (msg: Message) => {
+    const unsubMessage = messagingSocket.on('message.received', (msg: Message) => {
       if (msg.conversationId === requestedConversationId) {
         setMessages(prev => {
           if (prev.some(m => m.id === msg.id)) return prev;
           return [...prev, msg];
         });
-        void markAsRead(requestedConversationId).catch(() => {});
+        markConversationRead(requestedConversationId);
       }
     });
 
-    const unsubEdit = messagingSocket.on('message_edited', (msg: Message) => {
+    const unsubEdit = messagingSocket.on('message.edited', (msg: Message) => {
       if (msg.conversationId === requestedConversationId) {
         setMessages(prev => prev.map(m => m.id === msg.id ? msg : m));
       }
     });
 
-    const unsubDelete = messagingSocket.on('message_deleted', ({ messageId }: { messageId: string }) => {
-      setMessages(prev => prev.filter(m => m.id !== messageId));
-    });
-
-    const unsubReaction = messagingSocket.on('reaction_added', (msg: Message) => {
-      if (msg.conversationId === requestedConversationId) {
-        setMessages(prev => prev.map(m => m.id === msg.id ? msg : m));
+    const unsubDelete = messagingSocket.on('message.deleted', ({ id, conversationId: deletedConversationId }: { id: string; conversationId: string }) => {
+      if (deletedConversationId === requestedConversationId) {
+        setMessages(prev => prev.filter(m => m.id !== id));
       }
     });
 
-    const unsubTyping = messagingSocket.on('typing', (indicator: TypingIndicator) => {
-      if (indicator.conversationId === requestedConversationId) {
+    const unsubTyping = messagingSocket.on('message.typing', (event: { conversationId: string; walletAddress: string; isTyping: boolean }) => {
+      if (event.conversationId === requestedConversationId && normalizeParticipantId(event.walletAddress) !== currentUserId) {
         setTypingUsers(prev => {
           const next = new Set(prev);
-          if (indicator.isTyping) {
-            next.add(indicator.userId);
+          if (event.isTyping) {
+            next.add(normalizeParticipantId(event.walletAddress));
           } else {
-            next.delete(indicator.userId);
+            next.delete(normalizeParticipantId(event.walletAddress));
           }
           return next;
         });
@@ -176,152 +270,77 @@ export function useMessaging(conversationId?: string) {
     });
 
     return () => {
-      cancelled = true;
-      // If this effect's request is still the latest, clear loading
-      if (requestId === requestIdRef.current) {
-        isLoadingRef.current = false;
-        setIsLoading(false);
-      }
       unsubMessage();
       unsubEdit();
       unsubDelete();
-      unsubReaction();
       unsubTyping();
       if (typingTimerRef.current) {
         clearTimeout(typingTimerRef.current);
         typingTimerRef.current = undefined;
       }
     };
-  }, [conversationId]);
+  }, [address, authenticated, conversationId, currentUserId, loadMessages, markConversationRead]);
 
   const loadMore = useCallback(() => {
     const cid = activeConversationIdRef.current;
-    if (!cid) return;
-    if (!hasMore) return;
-    if (isLoadingRef.current) return;
+    if (!cid || !hasMore || isLoadingRef.current) return;
     const requestedCursor = cursorRef.current;
     if (!requestedCursor) return;
-    const requestedConversationId = cid;
-    const requestId = ++requestIdRef.current;
-    // Capture cursor before awaiting
-    const capturedCursor = requestedCursor;
-    isLoadingRef.current = true;
-    setIsLoading(true);
-    void (async () => {
-      try {
-        const { messages: newMessages, nextCursor } = await fetchMessages(
-          requestedConversationId,
-          capturedCursor,
-        );
-        if (activeConversationIdRef.current !== requestedConversationId) return;
-        if (requestId !== requestIdRef.current) return;
-        setMessages(prev => {
-          const existingIds = new Set(prev.map(m => m.id));
-          const unique = newMessages.filter(m => !existingIds.has(m.id));
-          // Prepend older page before existing
-          return [...unique, ...prev];
-        });
-        cursorRef.current = nextCursor;
-        setHasMore(!!nextCursor);
-      } catch (err) {
-        if (activeConversationIdRef.current === requestedConversationId && requestId === requestIdRef.current) {
-          setError(err instanceof Error ? err.message : 'Failed to load messages');
-        }
-      } finally {
-        if (activeConversationIdRef.current === requestedConversationId && requestId === requestIdRef.current) {
-          isLoadingRef.current = false;
-          setIsLoading(false);
-        }
-      }
-    })();
-  }, [hasMore]);
+    void loadMessages(cid, requestedCursor);
+  }, [hasMore, loadMessages]);
 
   //  Send Message 
 
   const handleSend = useCallback(async (content: string, file?: File) => {
     if (!conversationId) return;
-    
-    try {
-      const msg = await sendMessage(
-        conversationId,
-        content,
-        file ? 'file' : 'text',
-        file
-      );
-      setMessages(prev => {
-        if (prev.some(m => m.id === msg.id)) return prev;
-        return [...prev, msg];
-      });
-      return msg;
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to send');
-      throw err;
-    }
+    if (file) throw new Error('File attachments are not supported by the messaging API.');
+    const msg = await sendMessage(conversationId, content);
+    setMessages(prev => {
+      if (prev.some(m => m.id === msg.id)) return prev;
+      return [...prev, msg];
+    });
+    return msg;
   }, [conversationId]);
 
   // Edit Message 
 
   const handleEdit = useCallback(async (messageId: string, newContent: string) => {
     if (!conversationId) return;
-    
-    try {
-      const msg = await editMessage(conversationId, messageId, newContent);
-      setMessages(prev => prev.map(m => m.id === msg.id ? msg : m));
-      return msg;
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to edit');
-      throw err;
-    }
+    const msg = await editMessage(conversationId, messageId, newContent);
+    setMessages(prev => prev.map(m => m.id === msg.id ? msg : m));
+    return msg;
   }, [conversationId]);
 
   // Delete Message 
 
   const handleDelete = useCallback(async (messageId: string) => {
     if (!conversationId) return;
-    
-    try {
-      await deleteMessage(conversationId, messageId);
-      setMessages(prev => prev.filter(m => m.id !== messageId));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete');
-      throw err;
-    }
+    await deleteMessage(conversationId, messageId);
+    setMessages(prev => prev.filter(m => m.id !== messageId));
   }, [conversationId]);
 
   //  React 
 
   const handleReact = useCallback(async (messageId: string, emoji: string) => {
     if (!conversationId) return;
-    
-    try {
-      await addReaction(conversationId, messageId, emoji);
-      // Optimistic update
-      setMessages(prev => prev.map(m => {
-        if (m.id !== messageId) return m;
-        const hasReaction = m.reactions.some(r => r.userId === 'current-user' && r.emoji === emoji);
-        return {
-          ...m,
-          reactions: hasReaction
-            ? m.reactions.filter(r => !(r.userId === 'current-user' && r.emoji === emoji))
-            : [...m.reactions, { userId: 'current-user', emoji }],
-        };
-      }));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to react');
-    }
-  }, [conversationId]);
+    await addReaction(conversationId, messageId, emoji);
+    setMessages(prev => prev.map(m => {
+      if (m.id !== messageId) return m;
+      const hasReaction = m.reactions.some(r => normalizeParticipantId(r.userId) === currentUserId && r.emoji === emoji);
+      return {
+        ...m,
+        reactions: hasReaction
+          ? m.reactions.filter(r => !(normalizeParticipantId(r.userId) === currentUserId && r.emoji === emoji))
+          : [...m.reactions, { userId: address ?? '', emoji }],
+      };
+    }));
+  }, [address, conversationId, currentUserId]);
 
   // Search 
 
   const handleSearch = useCallback(async (query: string) => {
     if (!conversationId || !query.trim()) return [];
-    
-    try {
-      return await searchMessages(conversationId, query);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Search failed');
-      return [];
-    }
+    return await searchMessages(conversationId, query);
   }, [conversationId]);
 
   // Typing Indicator 
@@ -347,6 +366,12 @@ export function useMessaging(conversationId?: string) {
     };
   }, []);
 
+  const retryConnection = useCallback(() => {
+    if (typeof messagingSocket.retry === 'function') {
+      messagingSocket.retry();
+    }
+  }, []);
+
   // Current Conversation 
 
   const currentConversation = conversations.find(c => c.id === conversationId);
@@ -356,9 +381,14 @@ export function useMessaging(conversationId?: string) {
     messages,
     currentConversation,
     isLoading,
+    isLoadingConversations,
     hasMore,
     typingUsers,
-    error,
+    error: messagesError ?? conversationsError,
+    conversationsError,
+    messagesError,
+    connectionState,
+    retryConnection,
     loadMore,
     sendMessage: handleSend,
     editMessage: handleEdit,
@@ -367,5 +397,9 @@ export function useMessaging(conversationId?: string) {
     searchMessages: handleSearch,
     sendTyping: handleTyping,
     refreshConversations: loadConversations,
+    retryMessages: () => {
+      const cid = activeConversationIdRef.current;
+      if (cid) void loadMessages(cid);
+    },
   };
 }

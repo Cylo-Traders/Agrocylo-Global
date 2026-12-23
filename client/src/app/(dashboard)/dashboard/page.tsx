@@ -33,8 +33,12 @@ import { StatCard } from "@/components/shared/stat-card";
 import { PageHeader } from "@/components/shared/page-header";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { DashboardReadinessGate } from "@/components/DashboardReadinessGate";
+import { transactionExplorerUrl } from "@/services/stellar/explorer";
 import { useMyProducts } from "@/hooks/queries/useProducts";
-import { useSellerOrders } from "@/hooks/queries/useOrders";
+import {
+  buildMonthlyOrderBuckets,
+  useSellerOrders,
+} from "@/hooks/queries/useOrders";
 
 const EarningsLineChart = dynamic(
   () => import("@/components/shared/charts").then((m) => ({ default: m.EarningsLineChart })),
@@ -57,6 +61,15 @@ function StatCardSkeleton() {
   );
 }
 
+/** Honest empty state for charts with no real data (Issue #1473). */
+function ChartEmptyState({ message }: { message: string }) {
+  return (
+    <div className="flex h-[220px] items-center justify-center rounded-xl border border-dashed p-6 text-center text-sm text-muted-foreground">
+      {message}
+    </div>
+  );
+}
+
 /** Non-blocking error banner with retry action (Issue #1015). */
 function DataErrorBanner({
   message,
@@ -71,7 +84,7 @@ function DataErrorBanner({
     <div
       role="status"
       aria-live="assertive"
-      className="flex items-center justify-between gap-4 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"
+      className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"
     >
       <span className="flex items-center gap-2">
         <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
@@ -110,7 +123,7 @@ function PendingIndexRow({ txHash }: { txHash?: string }) {
         <p className="text-muted-foreground text-xs">
           {txHash ? (
             <a
-              href={https://stellar.expert/explorer/testnet/tx/}
+              href={transactionExplorerUrl(txHash)}
               target="_blank"
               rel="noreferrer"
               className="underline"
@@ -169,24 +182,24 @@ function DashboardContent() {
   const stats = [
     {
       label: "Total Revenue",
-      value: ${totalRevenue.toFixed(2)} XLM,
+      value: `${totalRevenue.toFixed(2)} XLM`,
       icon: DollarSign,
       change:
         completed.length > 0
-          ? ${completed.length} completed orders
+          ? `${completed.length} completed orders`
           : "No completed orders yet",
     },
     {
       label: "Active Products",
       value: products.filter((p) => p.is_available).length,
       icon: Package,
-      change: ${products.length} total listed,
+      change: `${products.length} total listed`,
     },
     {
       label: "Total Orders",
       value: orders.length,
       icon: ShoppingBag,
-      change: ${pending.length} awaiting confirmation,
+      change: `${pending.length} awaiting confirmation`,
     },
     {
       label: "Pending Orders",
@@ -196,23 +209,12 @@ function DashboardContent() {
     },
   ];
 
-  const earningsData = [
-    { month: "Jan", gross: 0, net: 0 },
-    { month: "Feb", gross: 0, net: 0 },
-    { month: "Mar", gross: 0, net: 0 },
-    { month: "Apr", gross: 0, net: 0 },
-    { month: "May", gross: 0, net: 0 },
-    { month: "Jun", gross: totalRevenue, net: totalRevenue * 0.97 },
-  ];
-
-  const ordersChart = [
-    {
-      month: "Jun",
-      completed: completed.length,
-      pending: pending.length,
-      refunded: orders.filter((o) => o.status === "Refunded").length,
-    },
-  ];
+  // Issue #1473: chart buckets come from real order timestamps, not placeholders.
+  const monthlyBuckets = buildMonthlyOrderBuckets(orders);
+  const chartRange =
+    monthlyBuckets.length > 0
+      ? `${monthlyBuckets[0].month} – ${monthlyBuckets[monthlyBuckets.length - 1].month} (UTC)`
+      : null;
 
   const recentOrders = orders.slice(0, 3);
 
@@ -246,21 +248,31 @@ function DashboardContent() {
           : stats.map((stat) => <StatCard key={stat.label} {...stat} />)}
       </div>
 
-      <div className="grid gap-6 lg:grid-cols-2">
-        <div className="rounded-2xl border bg-card p-6">
-          <h2 className="mb-4 font-semibold">Earnings Overview</h2>
+      <div className="grid min-w-0 gap-6 lg:grid-cols-2">
+        <div className="min-w-0 overflow-hidden rounded-2xl border bg-card p-4 sm:p-6">
+          <h2 className="font-semibold">Earnings Overview</h2>
+          <p className="mb-4 text-xs text-muted-foreground">
+            {chartRange ?? "No order history yet"}
+          </p>
           {isLoading ? (
             <Skeleton className="h-80 w-full" />
+          ) : completed.length > 0 ? (
+            <EarningsLineChart data={monthlyBuckets} />
           ) : (
-            <EarningsLineChart data={earningsData} />
+            <ChartEmptyState message="No completed sales yet. Earnings will appear here once orders are completed." />
           )}
         </div>
-        <div className="rounded-2xl border bg-card p-6">
-          <h2 className="mb-4 font-semibold">Orders Breakdown</h2>
+        <div className="min-w-0 overflow-hidden rounded-2xl border bg-card p-4 sm:p-6">
+          <h2 className="font-semibold">Orders Breakdown</h2>
+          <p className="mb-4 text-xs text-muted-foreground">
+            {chartRange ?? "No order history yet"}
+          </p>
           {isLoading ? (
             <Skeleton className="h-80 w-full" />
+          ) : monthlyBuckets.length > 0 ? (
+            <OrdersBarChart data={monthlyBuckets} />
           ) : (
-            <OrdersBarChart data={ordersChart} />
+            <ChartEmptyState message="No orders yet. Monthly order activity will appear here." />
           )}
         </div>
       </div>
@@ -297,7 +309,7 @@ function DashboardContent() {
               ) : (
                 <div
                   key={order.orderId}
-                  className="flex items-center justify-between px-6 py-4"
+                  className="flex flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-6"
                 >
                   <div>
                     <p className="text-sm font-medium">Order #{order.orderId}</p>
@@ -305,7 +317,7 @@ function DashboardContent() {
                       {order.buyer?.slice(0, 6)}…{order.buyer?.slice(-4)}
                     </p>
                   </div>
-                  <div className="flex items-center gap-4">
+                  <div className="flex flex-wrap items-center gap-3 sm:gap-4">
                     <StatusBadge status={order.status} />
                     <span className="text-sm font-semibold">
                       {(Number(order.amount ?? 0) / 1e7).toFixed(2)} XLM

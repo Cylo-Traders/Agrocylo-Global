@@ -3,6 +3,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertEndpointsValid, assertApiWsOriginsValid } from "./src/lib/endpointValidator";
 import { getAllowedProductImageHosts, getAllowedProductImageOrigins } from "./src/lib/productImagePolicy";
+import { buildContentSecurityPolicy, observabilityConnectSources } from "./src/lib/cspPolicy";
+import { apiBaseUrl } from "./src/lib/apiConfig";
 
 // ── Resolve repository root for Turbopack ────────────────────────────────
 // Issue #918: client fix derives repo root from config file location; this
@@ -49,6 +51,45 @@ function getRepoRoot(): string {
 }
 
 const repoRoot = getRepoRoot();
+
+// Next.js freezes public configuration into the browser bundle.
+apiBaseUrl(process.env.NEXT_PUBLIC_API_URL);
+if (process.env.NODE_ENV === "production" &&
+    !/^C[A-Z2-7]{55}$/.test(process.env.NEXT_PUBLIC_PRODUCTION_CONTRACT_ID ?? "")) {
+  throw new Error("Set NEXT_PUBLIC_PRODUCTION_CONTRACT_ID to the deployed contract address before building.");
+}
+
+// ── Issue #1377: block the localhost API fallback in production ──────────
+// The browser bundle falls back to http://localhost:5000 when
+// NEXT_PUBLIC_API_URL is unset, which can never reach a developer's machine
+// from a deployed browser and surfaces as an opaque `Failed to fetch`.
+// Fail the production build instead of silently shipping that fallback.
+function assertProductionApiUrl() {
+  if (process.env.NODE_ENV !== "production") return;
+  const raw = process.env.NEXT_PUBLIC_API_URL?.trim();
+  if (!raw) {
+    throw new Error(
+      "Set NEXT_PUBLIC_API_URL to the deployed API origin before building. " +
+        "Without it the browser falls back to http://localhost:5000 and product creation fails with `Failed to fetch`.",
+    );
+  }
+  let hostname: string;
+  try {
+    hostname = new URL(raw).hostname.toLowerCase();
+  } catch {
+    throw new Error(
+      "NEXT_PUBLIC_API_URL must be an absolute URL (e.g. https://api.example.com) before building.",
+    );
+  }
+  if (hostname === "localhost" || hostname === "127.0.0.1" || hostname === "0.0.0.0" || hostname === "::1" || hostname === "[::1]") {
+    throw new Error(
+      "NEXT_PUBLIC_API_URL points at localhost, which is unreachable from a deployed browser. " +
+        "Set it to the deployed API origin before building.",
+    );
+  }
+}
+
+assertProductionApiUrl();
 
 // ── Validate endpoints before using them for headers/images ─────────────
 // Mirrors client/next.config.ts validation (Issue #927). In production missing
@@ -105,7 +146,7 @@ const nextConfig: NextConfig = {
   output: "standalone",
   // Issue #755: shared monorepo packages ship raw TS source, so Next.js
   // needs to be told to transpile them like any other app source file.
-  transpilePackages: ["@agrocylo/wallet-core"],
+  transpilePackages: ["@agrocylo/instrumentation"],
   turbopack: {
     root: repoRoot,
   },
@@ -115,14 +156,41 @@ const nextConfig: NextConfig = {
     const imageHosts = ["ipfs.io", "gateway.pinata.cloud", sorobanRpc, horizonHostname, ...productImageHosts].filter(Boolean);
     const cspImageSources = [...new Set([...imageHosts.map((h) => `https://${h}`), ...productImageOrigins])].join(" ");
     const apiWsOrigins = [apiOrigin, wsOrigin].filter((o): o is string => Boolean(o));
-    const cspConnectSources = [`https://${sorobanRpc}`, `https://${horizonHostname}`, "https://freighter.app", ...new Set(apiWsOrigins)].join(" ");
+    const cspConnectSources = [`https://${sorobanRpc}`, `https://${horizonHostname}`, "https://freighter.app", ...new Set(apiWsOrigins)];
+    // Issue #1040: Sentry and first-party telemetry are configured via env but
+    // were never in connect-src, so their requests were blocked in production.
+    // Only origins the code actually validates are added, and only for features
+    // that are enabled -- an unset variable must not widen the policy.
+    const { origins: cspObservabilitySources, rejected: rejectedObservability } = observabilityConnectSources({
+      NEXT_PUBLIC_SENTRY_DSN: process.env.NEXT_PUBLIC_SENTRY_DSN,
+      NEXT_PUBLIC_TELEMETRY_ENABLED: process.env.NEXT_PUBLIC_TELEMETRY_ENABLED,
+      NEXT_PUBLIC_TELEMETRY_URL: process.env.NEXT_PUBLIC_TELEMETRY_URL,
+      NODE_ENV: process.env.NODE_ENV,
+    });
+    if (rejectedObservability.length > 0) {
+      // Names only. The values may contain a DSN public key, which is not a
+      // secret but does not belong in build logs either.
+      console.warn(
+        `[csp] ignoring malformed observability origin(s): ${rejectedObservability.join(", ")}`,
+      );
+    }
+    const contentSecurityPolicy = buildContentSecurityPolicy({
+      isProduction: process.env.NODE_ENV === "production",
+      // No nonce here: this is the static baseline for requests that do not
+      // pass through middleware. src/middleware.ts generates a per-request
+      // nonce and forwards it, which is what allows hydration (#1039).
+      nonce: null,
+      imageSources: cspImageSources.split(" ").filter(Boolean),
+      connectSources: cspConnectSources,
+      observabilitySources: cspObservabilitySources,
+    });
     return [
       {
         source: "/:path*",
         headers: [
           {
             key: "Content-Security-Policy",
-            value: `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' ${cspImageSources}; connect-src 'self' ${cspConnectSources}; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`,
+            value: contentSecurityPolicy,
           },
           { key: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains; preload" },
           { key: "X-Content-Type-Options", value: "nosniff" },

@@ -5,6 +5,8 @@ app = "agrocylo-agro-client"
 primary = "iad"
 
 [build]
+# deploy.yml builds the image with environment-scoped public build arguments.
+# fly deploy consumes that prebuilt image; [env] cannot change inlined values.
 
 [http_service]
   internal_port = 3001
@@ -21,3 +23,7 @@ primary = "iad"
 [[vm]]
   size = "shared-cpu-1x"
   memory = "512mb"
+
+# Public configuration, including NEXT_PUBLIC_AGRO_PRODUCTION_ENABLED,
+# is supplied by deploy.yml as image build arguments. Set environment-scoped
+# GitHub variables and rebuild the image when changing these values.

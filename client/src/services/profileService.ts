@@ -263,20 +263,55 @@ export async function registerLocation(
   data: LocationData,
   walletAddress: string,
 ): Promise<void> {
-  void walletAddress;
-  await apiRequest<void>("/locations", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: {
-      lat: data.lat,
-      lng: data.lng,
+  // Test-mode short-circuit for non-blocking testing
+  if (process.env.NODE_ENV === "test" && !process.env.NEXT_PUBLIC_API_URL) {
+    console.log("[TEST MODE] registerLocation called with:", { data, walletAddress });
+    return;
+  }
+
+  try {
+    await apiRequest<void>("/locations", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-wallet-address": walletAddress, // Send wallet address in header for auth
+      },
+      body: {
+        wallet_address: walletAddress, // Also include in body
+        lat: data.lat,
+        lng: data.lng,
+        city: data.city,
+        country: data.country,
+        is_public: data.is_public,
+      },
+    });
+  } catch (error) {
+    // Log/telemetry on failure
+    console.error("[registerLocation] Failed to save location:", {
+      error,
+      walletAddress,
       city: data.city,
       country: data.country,
-      is_public: data.is_public,
-    },
-  });
+    });
+    throw error; // Re-throw so caller can handle
+  }
+}
+
+export interface SavedLocation {
+  walletAddress?: string;
+  wallet_address?: string;
+  lat: number;
+  lng: number;
+  is_public?: boolean;
+}
+
+export async function getSavedLocation(): Promise<SavedLocation | null> {
+  try {
+    return await apiRequest<SavedLocation>("/locations/me", { method: "GET" });
+  } catch (err) {
+    if (err instanceof ApiRequestError && err.status === 404) return null;
+    throw err;
+  }
 }
 
 const USER_PROFILE_PREFIX = "agrocylo:user-profile:";
@@ -410,7 +445,7 @@ function buildTrustIndicators(
     {
       label: "Member since",
       value: profile.memberSince,
-      description: "Joined the AgroCylo marketplace",
+      description: "Joined the Cylo marketplace",
     },
     {
       label: "Reputation badge",

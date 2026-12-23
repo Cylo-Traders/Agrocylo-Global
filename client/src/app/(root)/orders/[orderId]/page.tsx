@@ -36,17 +36,16 @@ import {
 import { useWallet } from "@/hooks/useWallet";
 import { useEscrowContract } from "@/hooks/useEscrowContract";
 import { useSocket } from "@/hooks/useSocket";
-import { getOrder, type Order } from "@/services/stellar/contractService";
+import { getOrderDetails, type Order } from "@/services/stellar/contractService";
 import { formatTruncatedAddress } from "@/lib/helpers/format-address";
+import { DEFAULT_EXPIRY_HOURS, getOrderExpirySeconds } from "@/lib/order-expiry";
 import CountdownTimer from "@/components/orders/CountdownTimer";
 import DisputeForm from "@/components/orders/DisputeForm";
 import MilestoneEscrowProgress from "@/components/MilestoneEscrowProgress";
 import ProvenanceViewer from "@/components/ProvenanceViewer";
-import { fetchOrderProvenance } from "@/services/provenanceService";
+import { fetchOrderProvenanceWithError } from "@/services/provenanceService";
 import type { ProvenanceRecord } from "@/types/provenance";
 import { toast } from "sonner";
-
-const EXPIRY_HOURS = 96;
 
 export default function OrderDetailsPage() {
   const params = useParams<{ orderId: string }>();
@@ -68,12 +67,18 @@ export default function OrderDetailsPage() {
   const [milestoneIndex, setMilestoneIndex] = useState<number>(-1);
   const [advancingMilestone, setAdvancingMilestone] = useState(false);
   const [provenance, setProvenance] = useState<ProvenanceRecord | null>(null);
+  const [provenanceError, setProvenanceError] = useState<unknown>(null);
   const [provenanceLoading, setProvenanceLoading] = useState(true);
+  const [provenanceAttempt, setProvenanceAttempt] = useState(0);
+  const retryProvenance = useCallback(
+    () => setProvenanceAttempt((n) => n + 1),
+    [],
+  );
 
   // Tick expiry state outside render to keep it pure.
   useEffect(() => {
-    if (!order?.createdAt) return;
-    const expirySeconds = order.createdAt + EXPIRY_HOURS * 3600;
+    if (!order?.timestamp) return;
+    const expirySeconds = getOrderExpirySeconds(order);
     let cancelled = false;
     const tick = () => {
       if (!cancelled) {
@@ -86,14 +91,14 @@ export default function OrderDetailsPage() {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [order?.createdAt]);
+  }, [order?.timestamp, order?.deliveryDeadline]);
 
   const fetchOrder = useCallback(async () => {
     if (!orderId) return;
     setLoading(true);
     setError(null);
     try {
-      const res = await getOrder(orderId);
+      const res = await getOrderDetails(orderId);
       if (!res.success || !res.data) {
         throw new Error(res.error || "Failed to fetch order");
       }
@@ -113,9 +118,12 @@ export default function OrderDetailsPage() {
     if (!orderId) return;
     let cancelled = false;
     setProvenanceLoading(true);
-    void fetchOrderProvenance(orderId)
-      .then((rec) => {
-        if (!cancelled) setProvenance(rec);
+    setProvenanceError(null);
+    void fetchOrderProvenanceWithError(orderId)
+      .then(({ record, error }) => {
+        if (cancelled) return;
+        setProvenance(record);
+        setProvenanceError(error);
       })
       .finally(() => {
         if (!cancelled) setProvenanceLoading(false);
@@ -123,7 +131,7 @@ export default function OrderDetailsPage() {
     return () => {
       cancelled = true;
     };
-  }, [orderId]);
+  }, [orderId, provenanceAttempt]);
 
   // Real-time refresh when the backend's indexer reports a status change.
   useEffect(() => {
@@ -145,9 +153,9 @@ export default function OrderDetailsPage() {
   const isFarmer = useMemo(
     () =>
       Boolean(
-        connected && address && order?.seller && address === order.seller,
+        connected && address && order?.farmer && address === order.farmer,
       ),
-    [connected, address, order?.seller],
+    [connected, address, order?.farmer],
   );
 
   const isPending = order?.status === "Pending";
@@ -254,8 +262,8 @@ export default function OrderDetailsPage() {
   }
 
   const totalXlm = (Number(order.amount) / 1e7).toFixed(2);
-  const createdAtLabel = order.createdAt
-    ? new Date(order.createdAt * 1000).toLocaleString()
+  const createdAtLabel = order.timestamp
+    ? new Date(order.timestamp * 1000).toLocaleString()
     : "—";
 
   return (
@@ -281,7 +289,7 @@ export default function OrderDetailsPage() {
             </CardHeader>
             <CardContent className="grid gap-4 sm:grid-cols-2">
               <AddressBlock label="Buyer" address={order.buyer} />
-              <AddressBlock label="Farmer" address={order.seller} />
+              <AddressBlock label="Farmer" address={order.farmer} />
             </CardContent>
           </Card>
 
@@ -301,7 +309,10 @@ export default function OrderDetailsPage() {
                   label="Expiry"
                   value={
                     isPending ? (
-                      <CountdownTimer createdAt={order.createdAt} />
+                      <CountdownTimer
+                        createdAt={order.timestamp}
+                        deliveryDeadline={order.deliveryDeadline}
+                      />
                     ) : (
                       "—"
                     )
@@ -350,6 +361,8 @@ export default function OrderDetailsPage() {
           <ProvenanceViewer
             record={provenance}
             isLoading={provenanceLoading}
+            error={provenanceError}
+            onRetry={retryProvenance}
           />
         </div>
 
@@ -438,8 +451,9 @@ export default function OrderDetailsPage() {
             <CardContent className="space-y-2 py-4 text-xs">
               <p className="text-muted-foreground flex items-center gap-1.5">
                 <Clock className="size-3.5" />
-                Orders expire {EXPIRY_HOURS}h after creation. If not confirmed,
-                buyers can refund the escrow.
+                {order.deliveryDeadline
+                  ? "Orders expire at the agreed delivery deadline. If not confirmed, buyers can refund the escrow."
+                  : `Orders expire ${DEFAULT_EXPIRY_HOURS}h after creation. If not confirmed, buyers can refund the escrow.`}
               </p>
             </CardContent>
           </Card>

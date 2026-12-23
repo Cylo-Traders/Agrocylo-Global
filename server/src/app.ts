@@ -1,5 +1,6 @@
 import express from 'express';
 import type { Request, Response } from 'express';
+import path from 'node:path';
 import cors from 'cors';
 import { corsOptions } from './config/cors.js';
 import helmet from 'helmet';
@@ -27,20 +28,23 @@ import locationRoutes, { locationErrorHandler } from './routes/locationRoutes.js
 import notificationRoutes, { notificationErrorHandler } from './routes/notificationRoutes.js';
 import jobRoutes from './routes/jobRoutes.js';
 import demandSupplyRoutes from './routes/demandSupplyRoutes.js';
+import marketRoutes from './routes/marketRoutes.js';
 import metricsRoutes from './routes/metricsRoutes.js';
 import adminRoutes, { adminErrorHandler } from './routes/adminRoutes.js';
 import adminReconciliationRoutes from './routes/adminReconciliationRoutes.js';
 import disputeRoutes, { disputeUploadErrorHandler } from './routes/disputeRoutes.js';
 import cropPlanRoutes from './routes/cropPlanRoutes.js';
+import forecastRoutes from './routes/forecastRoutes.js';
 import equipmentRoutes from './routes/equipmentRoutes.js';
 import groupOrderRoutes, { groupOrderErrorHandler } from './routes/groupOrderRoutes.js';
 import referralRoutes, { referralErrorHandler } from './routes/referralRoutes.js';
 import integratorRoutes, { integratorErrorHandler } from './routes/integratorRoutes.js';
-import analyticsRoutes from './routes/analyticsRoutes.js';
+import analyticsRoutes, { analyticsErrorHandler } from './routes/analyticsRoutes.js';
 import governanceRoutes from './routes/governanceRoutes.js';
 import ussdRoutes from './routes/ussdRoutes.js';
 import documentRoutes from './routes/documentRoutes.js';
 import { registerAllEndpoints } from './openapi/endpoints.js';
+import { getIndexerStatus } from './services/indexerStatus.js';
 
 // Initialize error tracking and tracing
 initializeSentry('api');
@@ -80,6 +84,7 @@ app.use(
 
 app.use(cors(corsOptions));
 app.use(express.json());
+app.use('/uploads', express.static(path.resolve(process.cwd(), 'uploads')));
 app.use(requestContext);
 app.use(requestLogger);
 
@@ -107,9 +112,11 @@ app.use('/disputes', disputeRoutes);
 app.use(groupOrderRoutes);
 app.use('/graphql', graphqlRoutes);
 app.use(demandSupplyRoutes);
+app.use(marketRoutes);
 app.use(analyticsRoutes);
 app.use(jobRoutes);
 app.use(cropPlanRoutes);
+app.use(forecastRoutes);
 app.use(equipmentRoutes);
 app.use('/admin', adminRoutes);
 app.use('/admin/reconciliation', adminReconciliationRoutes);
@@ -163,6 +170,17 @@ app.get('/health', async (_req: Request, res: Response) => {
   res.status(statusCode).json(health);
 });
 
+app.get('/health/indexer', async (_req: Request, res: Response) => {
+  try {
+    const status = await getIndexerStatus();
+    const healthy = status.status === 'fresh' || status.status === 'disabled';
+    res.status(healthy ? 200 : 503).json(status);
+  } catch (error) {
+    logger.error('Indexer health check failed', error);
+    res.status(503).json({ enabled: config.runContractWatcher, status: 'unknown' });
+  }
+});
+
 app.use(metricsRoutes);
 
 // Sentry error handler (v8): captures errors with request context, then
@@ -174,6 +192,7 @@ app.use(disputeUploadErrorHandler);
 app.use(apiErrorHandler);
 app.use(profileErrorHandler);
 app.use(locationErrorHandler);
+app.use(analyticsErrorHandler);
 app.use(orderErrorHandler);
 app.use(notificationErrorHandler);
 app.use(groupOrderErrorHandler);

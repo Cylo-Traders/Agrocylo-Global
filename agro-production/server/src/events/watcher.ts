@@ -5,7 +5,7 @@ import logger from '../config/logger.js';
 import { prisma } from '../db/client.js';
 import { ProductionEventParser } from './parser.js';
 import { EventPersister } from './persister.js';
-import { recordPersistError } from './metrics.js';
+import { recordPersistError, recordReorgRollback } from './metrics.js';
 import type { RawSorobanEvent } from './types.js';
 import { captureAlert } from '../config/sentry.js';
 
@@ -21,7 +21,6 @@ const MAX_BACKFILL_BATCH = 100;
 // base64 encoding of "campaign" and "order" short symbols
 const CAMPAIGN_TOPIC = 'AAAADwAAAAhjYW1wYWlnbg==';
 const ORDER_TOPIC = 'AAAADwAAAAVvcmRlcg==';
-const DISPUTE_TOPIC = 'AAAADwAAAAdkaXNwdXRl';
 // base64 encoding of the "basket" short symbol
 const BASKET_TOPIC = 'AAAADwAAAAZiYXNrZXQAAA==';
 
@@ -34,7 +33,7 @@ const BASKET_CONTRACT_ID = config.basketContractId;
  */
 async function loadCursor(
   server: rpc.Server,
-): Promise<{ ledger: number; eventIndex: number }> {
+): Promise<{ ledger: number; eventIndex: number; ledgerHash: string | null }> {
   const cursor = await prisma.eventCursor.findUnique({
     where: { contractId: CONTRACT_ID },
   });
@@ -43,7 +42,11 @@ async function loadCursor(
       ledger: cursor.ledger,
       eventIndex: cursor.eventIndex,
     });
-    return { ledger: cursor.ledger, eventIndex: cursor.eventIndex };
+    return {
+      ledger: cursor.ledger,
+      eventIndex: cursor.eventIndex,
+      ledgerHash: cursor.ledgerHash ?? null,
+    };
   }
   const latest = await server.getLatestLedger();
   logger.info(
@@ -52,7 +55,7 @@ async function loadCursor(
       ledger: latest.sequence,
     },
   );
-  return { ledger: latest.sequence, eventIndex: 0 };
+  return { ledger: latest.sequence, eventIndex: 0, ledgerHash: null };
 }
 
 /**
@@ -65,6 +68,9 @@ async function advanceCursor(
   eventIndex: number,
   ledgerHash?: string,
 ): Promise<void> {
+  // Issue #1344: stamp a contract-scoped processing time so readiness never
+  // has to infer freshness from the shared transactions table.
+  const lastProcessedAt = new Date();
   await prisma.eventCursor.upsert({
     where: { contractId: CONTRACT_ID },
     create: {
@@ -72,10 +78,12 @@ async function advanceCursor(
       ledger,
       eventIndex,
       ledgerHash,
+      lastProcessedAt,
     },
     update: {
       ledger,
       eventIndex,
+      lastProcessedAt,
       ...(ledgerHash && { ledgerHash }),
     },
   });
@@ -114,25 +122,42 @@ async function withRetryJitter<T>(
 
 /**
  * Record a persistently failing event to the dead-letter transaction record
- * so it can be inspected and replayed by an operator.
+ * so it can be inspected and replayed by an operator (issue #1067).
+ *
+ * The row is keyed by the event's unique (ledger, eventIndex) and upserted,
+ * so a dependency-missing event that is retried every poll updates one
+ * replayable dead-letter row instead of creating duplicates.
  */
 async function recordDeadLetter(
   rawEvent: RawSorobanEvent,
   error: unknown,
 ): Promise<void> {
+  const payload = {
+    rawEvent,
+    error: error instanceof Error ? error.message : String(error),
+    failedAt: new Date().toISOString(),
+  } as unknown as Prisma.InputJsonValue;
+
   try {
-    await prisma.transaction.create({
-      data: {
+    await prisma.transaction.upsert({
+      where: {
+        ledger_eventIndex: {
+          ledger: rawEvent.ledger,
+          eventIndex: parseEventIndex(rawEvent.id),
+        },
+      },
+      create: {
         eventType: 'dead_letter',
         status: 'failed',
-        payload: {
-          rawEvent,
-          error: error instanceof Error ? error.message : String(error),
-          failedAt: new Date().toISOString(),
-        } as unknown as Prisma.InputJsonValue,
+        payload,
         ledger: rawEvent.ledger,
         eventIndex: parseEventIndex(rawEvent.id),
         txHash: rawEvent.txHash,
+      },
+      update: {
+        eventType: 'dead_letter',
+        status: 'failed',
+        payload,
       },
     });
     logger.error('Event moved to dead-letter queue', {
@@ -140,7 +165,7 @@ async function recordDeadLetter(
       id: rawEvent.id,
     });
     captureAlert(
-      "contract_watcher_ingestion_failure",
+      'contract_watcher_ingestion_failure',
       `Event ${rawEvent.id} at ledger ${rawEvent.ledger} moved to dead-letter queue`,
       { ledger: rawEvent.ledger, eventId: rawEvent.id },
     );
@@ -149,6 +174,100 @@ async function recordDeadLetter(
       error: dlErr instanceof Error ? dlErr.message : String(dlErr),
     });
   }
+}
+
+export interface DeadLetterReplayResult {
+  /** Dead letters that were replayed successfully and removed from the queue. */
+  replayed: number;
+  /** Dead letters that are still failing (or had an unparseable payload). */
+  failed: number;
+}
+
+/**
+ * Re-run dead-lettered raw events through the parser and persister
+ * (issue #1067). Rows that project successfully are removed from the queue;
+ * rows that fail again stay queued for the next replay. When
+ * `campaignOnChainId` is given, only child events of that campaign are
+ * replayed — used to replay after the parent campaign has been indexed.
+ *
+ * Called automatically after a `campaign.created` event is indexed, and
+ * exported for operators to replay exhausted events manually.
+ */
+export async function replayDeadLetterEvents(opts?: {
+  campaignOnChainId?: string;
+  limit?: number;
+}): Promise<DeadLetterReplayResult> {
+  const limit = Math.max(1, Math.min(opts?.limit ?? 50, 500));
+  const deadLetters = await prisma.transaction.findMany({
+    where: { eventType: 'dead_letter', status: 'failed' },
+    orderBy: [{ ledger: 'asc' }, { eventIndex: 'asc' }],
+    take: limit,
+  });
+
+  let replayed = 0;
+  let failed = 0;
+
+  for (const row of deadLetters) {
+    const payload = row.payload as { rawEvent?: RawSorobanEvent } | null;
+    const rawEvent = payload?.rawEvent;
+    if (!rawEvent) {
+      failed += 1;
+      continue;
+    }
+
+    const parsed = ProductionEventParser.tryParse(rawEvent);
+    if (!parsed) {
+      failed += 1;
+      continue;
+    }
+    if (
+      opts?.campaignOnChainId &&
+      'campaignId' in parsed &&
+      parsed.campaignId !== opts.campaignOnChainId
+    ) {
+      // Not a child of the campaign being indexed — leave it queued.
+      continue;
+    }
+
+    try {
+      // Remove the dead-letter row first: it occupies the event's unique
+      // (ledger, eventIndex) slot that the idempotency preflight checks.
+      await prisma.transaction.delete({ where: { id: row.id } });
+      try {
+        await EventPersister.persist(parsed);
+        replayed += 1;
+      } catch (persistErr) {
+        // Re-arm the dead letter (upsert recreates the row) so the event
+        // is never silently dropped.
+        await recordDeadLetter(rawEvent, persistErr);
+        failed += 1;
+      }
+    } catch (err) {
+      failed += 1;
+      logger.error('Dead-letter replay failed to remove row', {
+        id: row.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return { replayed, failed };
+}
+
+/** SDK 17 dropped `getLedger(seq)`; fetch one ledger via `getLedgers` instead. */
+async function getLedgerHash(
+  server: rpc.Server,
+  sequence: number,
+): Promise<string> {
+  const { ledgers } = await server.getLedgers({
+    startLedger: sequence,
+    pagination: { limit: 1 },
+  });
+  const ledger = ledgers[0];
+  if (!ledger || ledger.sequence !== sequence) {
+    throw new Error(`Ledger ${sequence} not available from RPC`);
+  }
+  return ledger.hash;
 }
 
 function parseEventIndex(id: string): number {
@@ -171,12 +290,12 @@ async function detectReorg(
   }
 
   try {
-    const ledger = await server.getLedger(trackedLedger);
-    if (ledger.hash !== trackedHash) {
+    const observedHash = await getLedgerHash(server, trackedLedger);
+    if (observedHash !== trackedHash) {
       logger.warn('Reorg detected: ledger hash mismatch', {
         trackedLedger,
         expectedHash: trackedHash,
-        observedHash: ledger.hash,
+        observedHash,
       });
       return trackedLedger; // Fork point is at this ledger
     }
@@ -215,7 +334,7 @@ async function handleReorg(forkPointLedger: number): Promise<void> {
       transactionsDeleted: deleted.count,
     });
 
-    // Emit metric for reorg detection
+    // Metric recorded only after successful rollback.
     recordReorgRollback(deleted.count);
   } catch (err) {
     logger.error('Failed to handle reorg', {
@@ -224,15 +343,6 @@ async function handleReorg(forkPointLedger: number): Promise<void> {
     });
     throw err;
   }
-}
-
-/**
- * Record a rollback metric when a reorg is detected.
- */
-function recordReorgRollback(transactionsReverted: number): void {
-  // Metrics would be recorded here — for now, this is a placeholder
-  // that allows the event persister to track reorgs
-  logger.info('Reorg rollback metric recorded', { transactionsReverted });
 }
 
 /**
@@ -245,11 +355,6 @@ async function pollEvents(
 ): Promise<{ events: rpc.Api.EventResponse[]; latestLedger: number }> {
   const now = await server.getLatestLedger();
   const latestLedger = now.sequence;
-
-  // Bounded backfill: never try to fetch more than MAX_BACKFILL_BATCH ledgers
-  // at once. If the gap is larger, the operator is alerted and must
-  // explicitly decide how to recover (manual cursor reset).
-  const endLedger = Math.min(startLedger + MAX_BACKFILL_BATCH, latestLedger);
 
   const filters: Parameters<typeof server.getEvents>[0]['filters'] = [
     {
@@ -299,9 +404,10 @@ export async function startProductionWatcher(): Promise<
   let currentLedger = cursor.ledger;
   let currentEventIndex = cursor.eventIndex;
 
-  let trackedLedgerHash: string | null = cursor.ledger > 0 ? null : null;
+  // Resume reorg detection from the hash persisted alongside the cursor.
+  let trackedLedgerHash: string | null = cursor.ledgerHash;
 
-  const interval = setInterval(async () => {
+  const poll = (async () => {
     try {
       const { events, latestLedger } = await pollEvents(server, currentLedger);
       const confirmedTipLedger = Math.max(0, latestLedger - CONFIRMATION_DEPTH);
@@ -374,6 +480,16 @@ export async function startProductionWatcher(): Promise<
               `EventPersister.persist(${event.action})`,
               3,
             );
+
+            // Issue #1067: once a parent campaign is indexed, replay any
+            // dead-lettered child events (investments, orders) that arrived
+            // out of order before their campaign.
+            if (event.action === 'campaign.created') {
+              await replayDeadLetterEvents({
+                campaignOnChainId: event.campaignId,
+                limit: 20,
+              });
+            }
           } catch (persistErr) {
             recordPersistError();
             await recordDeadLetter(
@@ -401,8 +517,7 @@ export async function startProductionWatcher(): Promise<
       if (maxEventLedger > currentLedger || maxEventIndex > currentEventIndex) {
         // Fetch the hash of the new cursor ledger for future reorg detection
         try {
-          const ledger = await server.getLedger(maxEventLedger);
-          trackedLedgerHash = ledger.hash;
+          trackedLedgerHash = await getLedgerHash(server, maxEventLedger);
         } catch (err) {
           logger.warn('Failed to fetch ledger hash for cursor tracking', {
             ledger: maxEventLedger,
@@ -413,7 +528,11 @@ export async function startProductionWatcher(): Promise<
 
         currentLedger = maxEventLedger;
         currentEventIndex = maxEventIndex;
-        await advanceCursor(currentLedger, currentEventIndex, trackedLedgerHash ?? undefined);
+        await advanceCursor(
+          currentLedger,
+          currentEventIndex,
+          trackedLedgerHash ?? undefined,
+        );
         logger.debug('Production watcher: cursor advanced', {
           ledger: currentLedger,
           eventIndex: currentEventIndex,
@@ -431,56 +550,8 @@ export async function startProductionWatcher(): Promise<
         { error: err instanceof Error ? err.message : String(err) },
       );
     }
-  }, POLL_INTERVAL_MS);
+  }) as () => void;
+  const interval = setInterval(poll, POLL_INTERVAL_MS);
 
   return interval;
-}
-
-function buildContractFilters() {
-  const filters: any[] = [];
-
-  if (config.escrowContractId) {
-    filters.push({
-      type: 'contract' as const,
-      contractIds: [config.escrowContractId],
-      topics: [[ORDER_TOPIC, '*']],
-    });
-  }
-
-  if (config.productionEscrowContractId) {
-    filters.push(
-      {
-        type: 'contract' as const,
-        contractIds: [config.productionEscrowContractId],
-        topics: [[CAMPAIGN_TOPIC, '*']],
-      },
-      {
-        type: 'contract' as const,
-        contractIds: [config.productionEscrowContractId],
-        topics: [[ORDER_TOPIC, '*']],
-      },
-      {
-        type: 'contract' as const,
-        contractIds: [config.productionEscrowContractId],
-        topics: [[DISPUTE_TOPIC, '*']],
-      },
-    );
-  }
-
-  if (config.contractId && config.contractId !== 'C...') {
-    filters.push(
-      {
-        type: 'contract' as const,
-        contractIds: [config.contractId],
-        topics: [[CAMPAIGN_TOPIC, '*']],
-      },
-      {
-        type: 'contract' as const,
-        contractIds: [config.contractId],
-        topics: [[ORDER_TOPIC, '*']],
-      },
-    );
-  }
-
-  return filters;
 }

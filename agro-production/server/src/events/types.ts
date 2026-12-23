@@ -42,7 +42,8 @@ interface BaseEvent {
   rawId: string;
   /** Preserved so API read models can be tied back to the confirmed ledger tx. */
   txHash?: string;
-  schemaVersion?: string;
+  /** Canonical schema version for this event (e.g., "1.0.0"). */
+  schemaVersion: string;
 }
 
 export interface CampaignCreatedEvent extends BaseEvent {
@@ -68,6 +69,15 @@ export interface CampaignSettledEvent extends BaseEvent {
   totalRevenue: string;
 }
 
+/** Investor claimed direct campaign proceeds via `claim_returns` (Issue #1343). */
+export interface CampaignClaimedEvent extends BaseEvent {
+  action: 'campaign.claimed';
+  campaignId: string;
+  investor: string;
+  /** i128 payout in stroops, as a decimal string. */
+  payout: string;
+}
+
 export interface OrderCreatedEvent extends BaseEvent {
   action: 'order.created';
   orderId: string;
@@ -89,6 +99,7 @@ export interface GenericCampaignEvent extends BaseEvent {
     | 'campaign.created'
     | 'campaign.invested'
     | 'campaign.settled'
+    | 'campaign.claimed'
     | 'order.created'
     | 'order.confirmed'
     | 'dispute.opened'
@@ -184,6 +195,7 @@ export type ParsedEvent =
   | CampaignCreatedEvent
   | CampaignInvestedEvent
   | CampaignSettledEvent
+  | CampaignClaimedEvent
   | OrderCreatedEvent
   | OrderConfirmedEvent
   | GenericCampaignEvent

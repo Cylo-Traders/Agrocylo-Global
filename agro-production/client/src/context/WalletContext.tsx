@@ -5,261 +5,305 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
+  type ReactNode,
 } from "react";
 import {
+  WALLET_ADAPTERS,
   connectWithWalletModal,
-  DEFAULT_WALLET_ID,
   disconnectWallet,
-  getWalletAdapter,
   initializeWalletKit,
   refreshWalletAvailability,
-  WALLET_ADAPTERS,
 } from "@/lib/wallets/registry";
-import type { WalletPlatform } from "@/lib/wallets/types";
+import type { WalletAdapter } from "@/lib/wallets/types";
 import {
   clearWalletSession,
   loadWalletSession,
   saveWalletSession,
 } from "@/lib/walletSession";
+import {
+  EXPECTED_NETWORK_PASSPHRASE,
+  compareNetworks,
+  type NetworkComparison,
+} from "@/lib/stellarNetwork";
 
 export type WalletState =
-  | "unavailable"
   | "disconnected"
+  | "connecting"
+  | "connected"
   | "wrong_network"
-  | "connected";
+  | "unknown_network"
+  | "unavailable"
+  | "error";
 
-export interface WalletOption {
+export interface WalletEntry {
   id: string;
   name: string;
-  available: boolean | null;
-  installUrl: string;
   iconUrl: string;
-  platforms: WalletPlatform[];
+  installUrl: string;
+  platforms: string[];
   supportsDeepLink: boolean;
+  available: boolean | null;
 }
 
-interface WalletContextType {
+interface WalletContextValue {
   address: string | null;
   connected: boolean;
   loading: boolean;
   reconnecting: boolean;
   error: string | null;
   walletState: WalletState;
-  walletId: string;
-  wallets: WalletOption[];
-  connect: (walletId?: string) => Promise<string | null>;
-  disconnect: () => Promise<void>;
-  selectWallet: (walletId: string) => void;
+  walletId: string | null;
+  wallets: WalletEntry[];
+  networkStatus: NetworkComparison | "checking";
+  networkPassphrase: string | null;
+  expectedNetworkPassphrase: string;
+  networkMismatch: boolean;
+  networkUnknown: boolean;
+  connect(id?: string): Promise<string | null>;
+  disconnect(): Promise<void>;
+  selectWallet(id: string): void;
+  signAndSubmit(xdr: string): Promise<string>;
 }
 
-function baseWalletOptions(): WalletOption[] {
-  return WALLET_ADAPTERS.map((adapter) => ({
+const WalletContext = createContext<WalletContextValue | undefined>(undefined);
+
+function buildWalletEntries(
+  adapters: WalletAdapter[],
+  availability: Map<string, boolean | null>,
+): WalletEntry[] {
+  return adapters.map((adapter) => ({
     id: adapter.id,
     name: adapter.name,
-    available: null,
-    installUrl: adapter.installUrl,
     iconUrl: adapter.iconUrl,
+    installUrl: adapter.installUrl,
     platforms: adapter.platforms,
     supportsDeepLink: adapter.supportsDeepLink,
+    available: availability.get(adapter.id) ?? null,
   }));
 }
 
-const defaultCtx: WalletContextType = {
-  address: null,
-  connected: false,
-  loading: false,
-  reconnecting: false,
-  error: null,
-  walletState: "disconnected",
-  walletId: DEFAULT_WALLET_ID,
-  wallets: baseWalletOptions(),
-  connect: async () => null,
-  disconnect: async () => {},
-  selectWallet: () => {},
-};
-
-export const WalletContext = createContext<WalletContextType>(defaultCtx);
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (
-    error &&
-    typeof error === "object" &&
-    "message" in error &&
-    typeof error.message === "string"
-  ) {
-    return error.message;
-  }
-  return String(error);
-}
-
-export function WalletProvider({ children }: { children: React.ReactNode }) {
+export function WalletProvider({ children }: { children: ReactNode }) {
   const [address, setAddress] = useState<string | null>(null);
-  const [connected, setConnected] = useState(false);
+  const [walletId, setWalletId] = useState<string | null>(null);
+  const [walletState, setWalletState] = useState<WalletState>("disconnected");
   const [loading, setLoading] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [walletId, setWalletId] = useState<string>(DEFAULT_WALLET_ID);
-  const [wallets, setWallets] = useState<WalletOption[]>(baseWalletOptions);
+  const [networkStatus, setNetworkStatus] = useState<
+    NetworkComparison | "checking"
+  >("checking");
+  const [networkPassphrase, setNetworkPassphrase] = useState<string | null>(
+    null,
+  );
+  const [availability, setAvailability] = useState<Map<string, boolean | null>>(
+    new Map(),
+  );
 
-  const computeWallets = useCallback(async (): Promise<WalletOption[]> => {
-    try {
-      const availability = await refreshWalletAvailability();
-      const byId = new Map(
-        availability.map(({ id, available }) => [id, available]),
-      );
-      return baseWalletOptions().map((wallet) => ({
-        ...wallet,
-        available: byId.get(wallet.id) ?? false,
-      }));
-    } catch {
-      return baseWalletOptions().map((wallet) => ({
-        ...wallet,
-        available: false,
-      }));
-    }
-  }, []);
+  const networkCheckId = useRef(0);
 
-  const refreshWallets = useCallback(async () => {
-    setWallets(await computeWallets());
-  }, [computeWallets]);
+  const wallets = buildWalletEntries(WALLET_ADAPTERS, availability);
+  const connected =
+    Boolean(address) &&
+    (walletState === "connected" ||
+      walletState === "wrong_network" ||
+      walletState === "unknown_network");
+  const networkMismatch = networkStatus === "mismatch";
+  const networkUnknown = networkStatus === "unknown" || networkStatus === "checking";
 
-  useEffect(() => {
-    let cancelled = false;
-    initializeWalletKit(loadWalletSession()?.walletId);
-    void computeWallets().then((options) => {
-      if (!cancelled) setWallets(options);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [computeWallets]);
-
-  const applyConnection = useCallback((pub: string, id: string) => {
-    setAddress(pub);
-    setConnected(true);
-    setError(null);
-    setWalletId(id);
-    saveWalletSession({ address: pub, connectedAt: Date.now(), walletId: id });
-  }, []);
-
-  const clearConnection = useCallback(() => {
-    setAddress(null);
-    setConnected(false);
-    setError(null);
-    clearWalletSession();
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    async function restoreSession() {
-      const session = loadWalletSession();
-      if (!session) return;
-
-      const id = session.walletId ?? DEFAULT_WALLET_ID;
-      setWalletId(id);
-      setReconnecting(true);
+  const checkNetwork = useCallback(
+    async (adapter: WalletAdapter) => {
+      const id = ++networkCheckId.current;
+      setNetworkStatus("checking");
       try {
-        initializeWalletKit(id);
-        const pub = await getWalletAdapter(id).getPublicKey({ silent: true });
-        if (cancelled) return;
-
-        if (!pub) {
-          clearWalletSession();
-          return;
-        }
-
-        applyConnection(pub, id);
+        const details = await adapter.getNetwork();
+        if (networkCheckId.current !== id) return;
+        const passphrase = details?.networkPassphrase ?? null;
+        setNetworkPassphrase(passphrase);
+        const comparison = compareNetworks(passphrase);
+        setNetworkStatus(comparison);
+        setWalletState(
+          comparison === "match"
+            ? "connected"
+            : comparison === "mismatch"
+              ? "wrong_network"
+              : "unknown_network",
+        );
       } catch {
-        if (!cancelled) clearWalletSession();
-      } finally {
-        if (!cancelled) setReconnecting(false);
+        if (networkCheckId.current !== id) return;
+        setNetworkPassphrase(null);
+        setNetworkStatus("unknown");
+        setWalletState("unknown_network");
       }
-    }
+    },
+    [],
+  );
 
-    void restoreSession();
-    return () => {
-      cancelled = true;
-    };
-  }, [applyConnection]);
+  const selectWallet = useCallback((id: string) => {
+    setWalletId(id);
+  }, []);
 
   const connect = useCallback(
-    async (requestedWalletId?: string) => {
+    async (id?: string): Promise<string | null> => {
       setLoading(true);
       setError(null);
       try {
-        if (!requestedWalletId) {
+        let resolvedAddress: string;
+        let resolvedWalletId: string;
+
+        if (id) {
+          const adapter = WALLET_ADAPTERS.find((a) => a.id === id);
+          if (!adapter) throw new Error(`Unknown wallet: ${id}`);
+          const available = await adapter.isAvailable();
+          if (!available) {
+            setWalletState("unavailable");
+            setWalletId(id);
+            return null;
+          }
+          const pk = await adapter.getPublicKey();
+          if (!pk) throw new Error("Wallet did not return a public key");
+          resolvedAddress = pk;
+          resolvedWalletId = id;
+        } else {
           const result = await connectWithWalletModal();
-          applyConnection(result.address, result.walletId);
-          void refreshWallets();
-          return result.address;
+          resolvedAddress = result.address;
+          resolvedWalletId = result.walletId;
         }
 
-        const adapter = getWalletAdapter(requestedWalletId);
-        const pub = await adapter.getPublicKey();
-        if (!pub) {
-          throw new Error(`Could not get public key from ${adapter.name}`);
+        setAddress(resolvedAddress);
+        setWalletId(resolvedWalletId);
+        saveWalletSession({
+          address: resolvedAddress,
+          connectedAt: Date.now(),
+          walletId: resolvedWalletId,
+        });
+
+        const adapter = WALLET_ADAPTERS.find((a) => a.id === resolvedWalletId);
+        if (adapter) {
+          await checkNetwork(adapter);
+        } else {
+          setWalletState("connected");
         }
-        applyConnection(pub, adapter.id);
-        void refreshWallets();
-        return pub;
+        return resolvedAddress;
       } catch (err) {
-        setError(errorMessage(err));
-        setConnected(false);
-        setAddress(null);
-        void refreshWallets();
+        const message =
+          err instanceof Error ? err.message : "Failed to connect wallet";
+        setError(message);
+        setWalletState("error");
         return null;
       } finally {
         setLoading(false);
       }
     },
-    [applyConnection, refreshWallets],
+    [checkNetwork],
   );
 
   const disconnect = useCallback(async () => {
     try {
       await disconnectWallet();
-    } finally {
-      clearConnection();
-      void refreshWallets();
+    } catch {
+      // best-effort
     }
-  }, [clearConnection, refreshWallets]);
-
-  const selectWallet = useCallback((id: string) => {
-    initializeWalletKit(id);
-    setWalletId(id);
+    clearWalletSession();
+    setAddress(null);
+    setWalletId(null);
+    setWalletState("disconnected");
+    setNetworkStatus("checking");
+    setNetworkPassphrase(null);
+    setError(null);
   }, []);
 
-  const activeWallet = wallets.find((wallet) => wallet.id === walletId);
-  const walletState: WalletState = connected
-    ? "connected"
-    : error && activeWallet?.available === false
-      ? "unavailable"
-      : "disconnected";
+  const signAndSubmit = useCallback(
+    async (xdr: string): Promise<string> => {
+      if (!walletId || !address) throw new Error("No wallet connected");
+      const adapter = WALLET_ADAPTERS.find((a) => a.id === walletId);
+      if (!adapter) throw new Error("Active wallet adapter not found");
+      return adapter.signTransaction(xdr, {
+        networkPassphrase: EXPECTED_NETWORK_PASSPHRASE,
+        address,
+      });
+    },
+    [walletId, address],
+  );
+
+  // Restore a persisted session on mount.
+  useEffect(() => {
+    const session = loadWalletSession();
+    if (!session) return;
+
+    setReconnecting(true);
+    const adapter = WALLET_ADAPTERS.find((a) => a.id === session.walletId);
+
+    (async () => {
+      try {
+        if (!adapter) {
+          // Unknown wallet — restore address only, skip network check.
+          setAddress(session.address);
+          setWalletId(session.walletId ?? null);
+          setWalletState("connected");
+          return;
+        }
+        initializeWalletKit(adapter.id);
+        const pk = await adapter.getPublicKey({ silent: true });
+        if (!pk) {
+          clearWalletSession();
+          return;
+        }
+        setAddress(pk);
+        setWalletId(adapter.id);
+        await checkNetwork(adapter);
+      } catch {
+        clearWalletSession();
+      } finally {
+        setReconnecting(false);
+      }
+    })();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Refresh wallet availability once per mount so the wallet list reflects
+  // what is actually installed in this browser.
+  useEffect(() => {
+    refreshWalletAvailability()
+      .then((results) => {
+        setAvailability(
+          new Map(results.map(({ id, available }) => [id, available])),
+        );
+      })
+      .catch(() => {
+        // Non-fatal: the list still renders with available === null.
+      });
+  }, []);
+
+  const value: WalletContextValue = {
+    address,
+    connected,
+    loading,
+    reconnecting,
+    error,
+    walletState,
+    walletId,
+    wallets,
+    networkStatus,
+    networkPassphrase,
+    expectedNetworkPassphrase: EXPECTED_NETWORK_PASSPHRASE,
+    networkMismatch,
+    networkUnknown,
+    connect,
+    disconnect,
+    selectWallet,
+    signAndSubmit,
+  };
 
   return (
-    <WalletContext.Provider
-      value={{
-        address,
-        connected,
-        loading,
-        reconnecting,
-        error,
-        walletState,
-        walletId,
-        wallets,
-        connect,
-        disconnect,
-        selectWallet,
-      }}
-    >
-      {children}
-    </WalletContext.Provider>
+    <WalletContext.Provider value={value}>{children}</WalletContext.Provider>
   );
 }
 
-export function useWallet() {
-  return useContext(WalletContext);
+export function useWallet(): WalletContextValue {
+  const context = useContext(WalletContext);
+  if (!context) {
+    throw new Error("useWallet must be used within a WalletProvider");
+  }
+  return context;
 }

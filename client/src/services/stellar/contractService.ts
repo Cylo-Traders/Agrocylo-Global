@@ -2,8 +2,8 @@
  * Soroban Contract Interaction Service
  *
  * Provides typed helpers for every escrow-contract method used by the
- * Agrocylo frontend: creating orders, confirming delivery, requesting
- * refunds, and querying order state.
+ * Agrocylo frontend: creating orders, confirming receipt, requesting
+ * expired-order refunds, and querying order state.
  *
  * All public functions return a {@link ContractResult} that wraps either
  * the decoded return value or a human-readable error so callers never
@@ -65,11 +65,6 @@ function isFeeRelatedError(errorMessage: string): boolean {
     lower.includes("tx_too_cheap") ||
     lower.includes("fee too low")
   );
-}
-
-export interface CreateOrderTx {
-  txXdr: string;
-  orderId: string;
 }
 
 // Re-export Order from canonical location so existing callers don't need to update.
@@ -196,32 +191,58 @@ async function submitTransaction(
 // ── Decode helpers ───────────────────────────────────────────────────────
 
 function decodeOrderStatus(val: StellarSdk.xdr.ScVal): string {
-  const vec = val.vec();
-  if (vec && vec.length > 0) {
-    return vec[0].sym().toString();
+  if (val.type === "scvVec" && val.vec && val.vec.length > 0) {
+    const first = val.vec[0];
+    if (first.type === "scvSymbol") return first.value;
+    return String(StellarSdk.scValToNative(first));
   }
   return "Unknown";
 }
 
-function decodeOrder(val: StellarSdk.xdr.ScVal): Order {
-  const fields = val.map();
-  if (!fields) throw new Error("Expected map value for order");
+function decodeOrder(val: StellarSdk.xdr.ScVal, orderId: string): Order {
+  if (val.type !== "scvMap" || !val.map) {
+    throw new Error("Expected map value for order");
+  }
+  const fields = val.map;
 
   const get = (key: string): StellarSdk.xdr.ScVal => {
     const entry = fields.find(
-      (e) => e.key().sym().toString() === key
+      (e) => e.key.type === "scvSymbol" && e.key.value === key,
     );
     if (!entry) throw new Error(`Missing field: ${key}`);
-    return entry.val();
+    return entry.val;
   };
 
+  const getOptional = (key: string): StellarSdk.xdr.ScVal | undefined => {
+    const entry = fields.find(
+      (e) => e.key.type === "scvSymbol" && e.key.value === key,
+    );
+    return entry?.val;
+  };
+
+  const deadlineVal =
+    getOptional("delivery_deadline") ??
+    getOptional("deadline") ??
+    getOptional("expires_at");
+  const rawDeadline = deadlineVal
+    ? Number(StellarSdk.scValToNative(deadlineVal))
+    : undefined;
+  const deliveryDeadline =
+    rawDeadline && Number.isFinite(rawDeadline) && rawDeadline > 0
+      ? rawDeadline > 1e12
+        ? Math.floor(rawDeadline / 1000)
+        : rawDeadline
+      : undefined;
+
   return {
-    orderId: StellarSdk.scValToNative(get("order_id")),
+    orderId,
     buyer: StellarSdk.Address.fromScVal(get("buyer")).toString(),
-    seller: StellarSdk.Address.fromScVal(get("seller")).toString(),
-    amount: StellarSdk.scValToNative(get("amount")),
+    farmer: StellarSdk.Address.fromScVal(get("farmer")).toString(),
+    token: StellarSdk.Address.fromScVal(get("token")).toString(),
+    amount: BigInt(StellarSdk.scValToNative(get("amount"))),
     status: decodeOrderStatus(get("status")),
-    createdAt: Number(StellarSdk.scValToNative(get("created_at"))),
+    timestamp: Number(StellarSdk.scValToNative(get("timestamp"))),
+    ...(deliveryDeadline !== undefined ? { deliveryDeadline } : {}),
   };
 }
 
@@ -244,7 +265,7 @@ export async function createOrder(
   deliveryDeadline?: string
 ): Promise<ContractResult<string>> {
   try {
-    const built = await createOrderWithOrderId(
+    const built = await buildCreateOrderTransaction(
       buyer,
       farmer,
       token,
@@ -254,34 +275,30 @@ export async function createOrder(
     if (!built.success || !built.data) {
       return { success: false, error: built.error || "Failed to build create_order" };
     }
-    return { success: true, data: built.data.txXdr };
+    return { success: true, data: built.data };
   } catch (err) {
     return { success: false, error: (err as Error).message };
   }
 }
 
 /**
- * Build a `create_order` transaction and also extract the returned `order_id`
- * from Soroban simulation.
+ * Build a `create_order` transaction. Simulation return values are never used
+ * as an order id — the authoritative id comes from the indexed order.created
+ * event after the transaction is confirmed.
  */
-export async function createOrderWithOrderId(
+export async function buildCreateOrderTransaction(
   buyer: string,
   farmer: string,
   token: string,
   amount: bigint,
   deliveryDeadline?: string,
-): Promise<ContractResult<CreateOrderTx>> {
+): Promise<ContractResult<string>> {
   try {
     // Test mode: return dummy transaction
     if (isTestMode()) {
-      // Return a minimal XDR string and generate a deterministic order ID
-      const orderId = String(Date.now());
       return {
         success: true,
-        data: {
-          txXdr: "AAAAAgAAAAABAABkdwAAAAIAAAABAAAAFgAAAAAABcekAAAB4w==",
-          orderId,
-        },
+        data: "AAAAAgAAAAABAABkdwAAAAIAAAABAAAAFgAAAAAABcekAAAB4w==",
       };
     }
 
@@ -321,14 +338,9 @@ export async function createOrderWithOrderId(
 
     const successSim =
       simulated as StellarSdk.rpc.Api.SimulateTransactionSuccessResponse;
-    const retval = successSim.result?.retval;
-    if (!retval) throw new Error("No return value from create_order");
-
-    const orderIdNative = StellarSdk.scValToNative(retval);
-    const orderId = String(orderIdNative);
 
     const prepared = StellarSdk.rpc.assembleTransaction(tx, successSim).build();
-    return { success: true, data: { txXdr: prepared.toXDR(), orderId } };
+    return { success: true, data: prepared.toXDR() };
   } catch (err) {
     return { success: false, error: (err as Error).message };
   }
@@ -383,23 +395,23 @@ export async function approveToken(
 }
 
 /**
- * Build a `confirm_delivery` transaction.
+ * Build a `confirm_receipt` transaction.
  *
  * @param buyer   - Stellar public key of the buyer confirming delivery
  * @param orderId - On-chain order identifier
  * @returns Transaction XDR ready for wallet signing
  */
-export async function confirmDelivery(
+export async function confirmReceipt(
   buyer: string,
   orderId: string
 ): Promise<ContractResult<string>> {
   try {
     const tx = await buildTransaction(
       buyer,
-      "confirm_delivery",
+      "confirm_receipt",
       [
         new StellarSdk.Address(buyer).toScVal(),
-        StellarSdk.nativeToScVal(orderId, { type: "symbol" }),
+        StellarSdk.nativeToScVal(BigInt(orderId), { type: "u64" }),
       ],
     );
     return { success: true, data: tx.toXDR() };
@@ -409,23 +421,23 @@ export async function confirmDelivery(
 }
 
 /**
- * Build a `refund_order` transaction.
+ * Build a `refund_expired_order` transaction.
  *
  * @param caller  - Stellar public key of the caller requesting the refund
  * @param orderId - On-chain order identifier
  * @returns Transaction XDR ready for wallet signing
  */
-export async function refundOrder(
+export async function refundExpiredOrder(
   caller: string,
   orderId: string
 ): Promise<ContractResult<string>> {
   try {
     const tx = await buildTransaction(
       caller,
-      "refund_order",
+      "refund_expired_order",
       [
         new StellarSdk.Address(caller).toScVal(),
-        StellarSdk.nativeToScVal(orderId, { type: "symbol" }),
+        StellarSdk.nativeToScVal(BigInt(orderId), { type: "u64" }),
       ],
     );
     return { success: true, data: tx.toXDR() };
@@ -470,12 +482,12 @@ export async function openDispute(
  *
  * @param admin          - Stellar public key of the admin
  * @param orderId        - On-chain order identifier
- * @param resolveToBuyer - True to refund buyer, false to release to farmer
+ * @param resolution - Contract `DisputeResolution` variant
  */
 export async function resolveDispute(
   admin: string,
   orderId: string,
-  resolveToBuyer: boolean
+  resolution: DisputeResolution
 ): Promise<ContractResult<string>> {
   try {
     const tx = await buildTransaction(
@@ -484,7 +496,7 @@ export async function resolveDispute(
       [
         new StellarSdk.Address(admin).toScVal(),
         StellarSdk.nativeToScVal(BigInt(orderId), { type: "u64" }),
-        StellarSdk.nativeToScVal(resolveToBuyer, { type: "bool" }),
+        disputeResolutionScVal(resolution),
       ]
     );
     return { success: true, data: tx.toXDR() };
@@ -494,14 +506,14 @@ export async function resolveDispute(
 }
 
 /**
- * Build a `split_funds` transaction (Admin only).
+ * Resolve a disputed order using the contract's `Split(bps)` outcome.
  *
  * @param admin       - Stellar public key of the admin
  * @param orderId     - On-chain order identifier
  * @param buyerShare  - Amount to refund to buyer
  * @param farmerShare - Amount to release to farmer
  */
-export async function splitFunds(
+export async function resolveSplitDispute(
   admin: string,
   orderId: string,
   buyerShare: bigint,
@@ -510,12 +522,14 @@ export async function splitFunds(
   try {
     const tx = await buildTransaction(
       admin,
-      "split_funds",
+      "resolve_dispute",
       [
         new StellarSdk.Address(admin).toScVal(),
         StellarSdk.nativeToScVal(BigInt(orderId), { type: "u64" }),
-        StellarSdk.nativeToScVal(buyerShare, { type: "i128" }),
-        StellarSdk.nativeToScVal(farmerShare, { type: "i128" }),
+        disputeResolutionScVal({
+          tag: "Split",
+          buyerShareBps: Number((buyerShare * 10_000n) / (buyerShare + farmerShare)),
+        }),
       ]
     );
     return { success: true, data: tx.toXDR() };
@@ -530,7 +544,7 @@ export async function splitFunds(
  * @param orderId - On-chain order identifier
  * @returns Decoded {@link Order} object
  */
-export async function getOrder(
+export async function getOrderDetails(
   orderId: string
 ): Promise<ContractResult<Order>> {
   try {
@@ -551,7 +565,7 @@ export async function getOrder(
     })
       .addOperation(
         contract.call(
-          "get_order",
+          "get_order_details",
           StellarSdk.nativeToScVal(BigInt(orderId), { type: "u64" })
         )
       )
@@ -571,10 +585,10 @@ export async function getOrder(
     const returnVal = successResult.result?.retval;
 
     if (!returnVal) {
-      throw new Error("No return value from get_order");
+      throw new Error("No return value from get_order_details");
     }
 
-    return { success: true, data: decodeOrder(returnVal) };
+    return { success: true, data: decodeOrder(returnVal, orderId) };
   } catch (err) {
     return { success: false, error: (err as Error).message };
   }

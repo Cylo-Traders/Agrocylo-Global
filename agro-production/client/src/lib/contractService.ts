@@ -13,6 +13,8 @@
 
 import * as StellarSdk from "@stellar/stellar-sdk";
 import { estimateInclusionFee } from "./feeStrategy";
+import { createSorobanRpcServer } from "./rpcClient";
+import { assembleSorobanTransaction } from "./transactionAssembler";
 
 const rpcUrl = () =>
   process.env.NEXT_PUBLIC_SOROBAN_RPC_URL ?? "https://soroban-testnet.stellar.org";
@@ -29,7 +31,7 @@ export interface ContractResult<T> {
 }
 
 function server(): StellarSdk.rpc.Server {
-  return new StellarSdk.rpc.Server(rpcUrl());
+  return createSorobanRpcServer(rpcUrl());
 }
 
 function contract(): StellarSdk.Contract {
@@ -50,6 +52,7 @@ export const u64 = (v: string | number | bigint) =>
   StellarSdk.nativeToScVal(BigInt(v), { type: "u64" });
 export const u32 = (v: number) => StellarSdk.nativeToScVal(v, { type: "u32" });
 export const i128 = (v: bigint) => StellarSdk.nativeToScVal(v, { type: "i128" });
+export const str = (v: string) => StellarSdk.nativeToScVal(v, { type: "string" });
 export const addrVec = (addrs: string[]) =>
   StellarSdk.xdr.ScVal.scvVec(
     addrs.map((a) => new StellarSdk.Address(a).toScVal()),
@@ -108,12 +111,10 @@ export async function buildContractTx(
       );
     }
 
-    const prepared = StellarSdk.rpc
-      .assembleTransaction(
-        tx,
-        simulated as StellarSdk.rpc.Api.SimulateTransactionSuccessResponse,
-      )
-      .build();
+    const prepared = assembleSorobanTransaction(
+      tx,
+      simulated as StellarSdk.rpc.Api.SimulateTransactionSuccessResponse,
+    ).build();
 
     return { success: true, data: prepared.toXDR() };
   } catch (err) {
@@ -171,16 +172,26 @@ export function buildStartProduction(
   return buildContractTx(farmer, "start_production", () => [addr(farmer), u64(campaignId)]);
 }
 
-/** Farmer marks harvest done; requires an independent attester co-signature. */
+/**
+ * Farmer marks harvest done with explicit attested produce metadata
+ * (`crop`, `harvestQuantity`, `harvestUnit`); requires an independent attester
+ * co-signature.
+ */
 export function buildMarkHarvest(
   farmer: string,
   attesterCaller: string,
   campaignId: string,
+  crop: string,
+  harvestQuantity: bigint,
+  harvestUnit: string,
 ): Promise<ContractResult<string>> {
   return buildContractTx(farmer, "mark_harvest", () => [
     addr(farmer),
     addr(attesterCaller),
     u64(campaignId),
+    str(crop),
+    i128(harvestQuantity),
+    str(harvestUnit),
   ]);
 }
 

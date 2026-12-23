@@ -1,7 +1,18 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from 'react';
-import type { Message, User } from '../types/messaging';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Button } from '@/components/ui/button';
+import { Label } from '@/components/ui/label';
+import { Textarea } from '@/components/ui/textarea';
+import { normalizeParticipantId, type Message, type User } from '../types/messaging';
 
 interface ChatWindowProps {
   messages: Message[];
@@ -10,15 +21,17 @@ interface ChatWindowProps {
   isLoading: boolean;
   hasMore: boolean;
   typingUsers: Set<string>;
+  error?: string | null;
+  onRetry?: () => void;
   onLoadMore: () => void;
   onSend: (content: string, file?: File) => Promise<Message | undefined>;
   onEdit: (messageId: string, content: string) => Promise<Message | undefined>;
   onDelete: (messageId: string) => Promise<void>;
   onReact: (messageId: string, emoji: string) => void;
   onTyping: () => void;
+  onBack?: () => void;
   onBlock?: () => void;
-  onReport?: (messageId: string) => void;
-  onMute?: () => void;
+  onReport?: (messageId: string, reason: string) => Promise<void> | void;
   onSearch?: (query: string) => Promise<Message[]>;
 }
 
@@ -31,15 +44,17 @@ export default function ChatWindow({
   isLoading,
   hasMore,
   typingUsers,
+  error = null,
+  onRetry,
   onLoadMore,
   onSend,
   onEdit,
   onDelete,
   onReact,
   onTyping,
+  onBack,
   onBlock,
   onReport,
-  onMute,
   onSearch,
 }: ChatWindowProps) {
   const [input, setInput] = useState('');
@@ -49,10 +64,28 @@ export default function ChatWindow({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<Message[]>([]);
   const [isSearching, setIsSearching] = useState(false);
+  const [searchSubmitted, setSearchSubmitted] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [selectedSearchMessage, setSelectedSearchMessage] = useState<Message | null>(null);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [reportingMessage, setReportingMessage] = useState<Message | null>(null);
+  const [reportReason, setReportReason] = useState('');
+  const [isSubmittingReport, setIsSubmittingReport] = useState(false);
+  const [reportError, setReportError] = useState<string | null>(null);
+  const [reportSuccess, setReportSuccess] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const searchRequestRef = useRef(0);
+  const reportSubmittingRef = useRef(false);
+  const visibleMessages = [
+    ...messages,
+    ...(selectedSearchMessage && !messages.some((message) => message.id === selectedSearchMessage.id)
+      ? [selectedSearchMessage]
+      : []),
+  ].sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
 
   // Auto-scroll to bottom on new messages
   useEffect(() => {
@@ -60,6 +93,14 @@ export default function ChatWindow({
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
   }, [messages.length, hasMore]);
+
+  useEffect(() => {
+    if (!highlightedMessageId) return;
+    const target = Array.from(
+      messagesContainerRef.current?.querySelectorAll<HTMLElement>('[data-message-id]') ?? [],
+    ).find((element) => element.dataset.messageId === highlightedMessageId);
+    target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [highlightedMessageId, visibleMessages.length]);
 
   // Handle scroll for pagination
   const handleScroll = useCallback(() => {
@@ -72,14 +113,14 @@ export default function ChatWindow({
   }, [isLoading, hasMore, onLoadMore]);
 
   const handleSend = async () => {
-    if (!input.trim() && !selectedFile) return;
-    
+    if (!input.trim()) return;
     try {
-      await onSend(input.trim(), selectedFile || undefined);
+      await onSend(input.trim());
       setInput('');
       setSelectedFile(null);
+      setSendError(null);
     } catch (err) {
-      console.error('Failed to send:', err);
+      setSendError(err instanceof Error ? err.message : 'Failed to send message');
     }
   };
 
@@ -112,29 +153,110 @@ export default function ChatWindow({
   const handleSearch = async () => {
     if (!searchQuery.trim() || !onSearch) return;
     
+    const requestId = ++searchRequestRef.current;
     setIsSearching(true);
+    setSearchSubmitted(true);
+    setSearchError(null);
+    setSearchResults([]);
     try {
       const results = await onSearch(searchQuery);
-      setSearchResults(results);
+      if (requestId === searchRequestRef.current) setSearchResults(results);
     } catch (err) {
-      console.error('Search failed:', err);
+      if (requestId === searchRequestRef.current) {
+        setSearchError(err instanceof Error ? err.message : 'Search failed');
+      }
     } finally {
-      setIsSearching(false);
+      if (requestId === searchRequestRef.current) setIsSearching(false);
     }
+  };
+
+  const clearSearch = () => {
+    searchRequestRef.current++;
+    setIsSearching(false);
+    setSearchQuery('');
+    setSearchResults([]);
+    setSearchSubmitted(false);
+    setSearchError(null);
+    setSelectedSearchMessage(null);
+    setHighlightedMessageId(null);
+  };
+
+  const openSearchResult = (message: Message) => {
+    searchRequestRef.current++;
+    setIsSearching(false);
+    setSelectedSearchMessage(message);
+    setHighlightedMessageId(message.id);
+    setSearchQuery('');
+    setSearchResults([]);
+    setSearchSubmitted(false);
+    setSearchError(null);
   };
 
   const formatMessageTime = (date: Date) => {
     return new Date(date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   };
 
-  const isOwnMessage = (msg: Message) => msg.senderId === currentUserId;
+  const isOwnMessage = (msg: Message) =>
+    normalizeParticipantId(msg.senderId) === normalizeParticipantId(currentUserId);
+
+  const openReportDialog = (msg: Message) => {
+    setReportingMessage(msg);
+    setReportReason('');
+    setReportError(null);
+    setReportSuccess(null);
+  };
+
+  const closeReportDialog = () => {
+    if (reportSubmittingRef.current || isSubmittingReport) return;
+    setReportingMessage(null);
+    setReportReason('');
+    setReportError(null);
+  };
+
+  const handleReportSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onReport || !reportingMessage || reportSubmittingRef.current) return;
+
+    const trimmedReason = reportReason.trim();
+    if (!trimmedReason) {
+      setReportError('Please provide a reason for reporting this message.');
+      return;
+    }
+
+    reportSubmittingRef.current = true;
+    setIsSubmittingReport(true);
+    setReportError(null);
+    try {
+      await onReport(reportingMessage.id, trimmedReason);
+      setReportingMessage(null);
+      setReportReason('');
+      setReportSuccess('Message reported. Thank you for your feedback.');
+    } catch (err) {
+      setReportError(err instanceof Error ? err.message : 'Failed to report message');
+    } finally {
+      reportSubmittingRef.current = false;
+      setIsSubmittingReport(false);
+    }
+  };
 
   return (
-    <div className="flex flex-col h-full bg-gray-50">
+    <div className="flex flex-col h-full min-w-0 bg-gray-50">
       {/* Header  */}
-      <div className="px-6 py-4 bg-white border-b border-gray-200 flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <div className="relative">
+      <div className="px-3 sm:px-6 py-3 sm:py-4 bg-white border-b border-gray-200 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          {onBack && (
+            <button
+              type="button"
+              onClick={onBack}
+              aria-label="Back to conversations"
+              className="md:hidden p-2 -ml-1 rounded-lg hover:bg-gray-100 text-gray-600 shrink-0"
+            >
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
+              </svg>
+            </button>
+          )}
+          <div className="relative shrink-0">
             <div className="w-10 h-10 rounded-full bg-gradient-to-br from-green-400 to-blue-500 flex items-center justify-center text-white font-semibold">
               {otherUser?.name?.charAt(0).toUpperCase() || '?'}
             </div>
@@ -142,26 +264,35 @@ export default function ChatWindow({
               <div className="absolute bottom-0 right-0 w-2.5 h-2.5 bg-green-500 rounded-full border-2 border-white" />
             )}
           </div>
-          <div>
-            <h3 className="font-semibold text-gray-900">{otherUser?.name || 'Unknown'}</h3>
-            <p className="text-xs text-gray-500">
+          <div className="min-w-0">
+            <h3 className="font-semibold text-gray-900 truncate">{otherUser?.name || 'Unknown'}</h3>
+            <p className="text-xs text-gray-500 truncate">
               {otherUser?.isOnline ? 'Online' : otherUser?.lastSeen ? `Last seen ${new Date(otherUser.lastSeen).toLocaleDateString()}` : 'Offline'}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {/* Search */}
           <div className="relative">
             <input
               type="text"
               placeholder="Search messages..."
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => {
+                searchRequestRef.current++;
+                setIsSearching(false);
+                setSearchQuery(e.target.value);
+                setSearchResults([]);
+                setSearchSubmitted(false);
+                setSearchError(null);
+                setSelectedSearchMessage(null);
+                setHighlightedMessageId(null);
+              }}
               onKeyDown={(e) => e.key === 'Enter' && handleSearch()}
-              className="pl-9 pr-4 py-2 bg-gray-100 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 w-48"
+              className="pl-8 sm:pl-9 pr-3 sm:pr-4 py-2 bg-gray-100 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 w-28 sm:w-48"
             />
-            <svg className="w-4 h-4 text-gray-400 absolute left-3 top-2.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <svg className="w-4 h-4 text-gray-400 absolute left-2.5 sm:left-3 top-2.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
             </svg>
           </div>
@@ -174,11 +305,6 @@ export default function ChatWindow({
               </svg>
             </button>
             <div className="absolute right-0 mt-2 w-48 bg-white rounded-lg shadow-lg border border-gray-200 hidden group-hover:block z-50">
-              {onMute && (
-                <button onClick={onMute} className="w-full px-4 py-2 text-left text-sm hover:bg-gray-50 flex items-center gap-2">
-                  <span>🔕</span> Mute conversation
-                </button>
-              )}
               {onBlock && (
                 <button onClick={onBlock} className="w-full px-4 py-2 text-left text-sm hover:bg-gray-50 text-red-600 flex items-center gap-2">
                   <span>🚫</span> Block user
@@ -190,11 +316,54 @@ export default function ChatWindow({
       </div>
 
       {/*  Search Results  */}
-      {searchResults.length > 0 && (
-        <div className="bg-yellow-50 px-4 py-2 border-b border-yellow-200 flex items-center justify-between">
-          <span className="text-sm text-yellow-800">{searchResults.length} results found</span>
-          <button onClick={() => { setSearchResults([]); setSearchQuery(''); }} className="text-sm text-yellow-600 hover:text-yellow-800">
-            Clear
+      {(isSearching || searchError || searchSubmitted || searchResults.length > 0) && (
+        <div className="bg-yellow-50 px-4 py-3 border-b border-yellow-200" aria-live="polite">
+          <div className="flex items-center justify-between">
+            <span className="text-sm text-yellow-800">
+              {isSearching ? 'Searching messages…'
+                : searchError ? `Search failed: ${searchError}`
+                  : searchResults.length ? `${searchResults.length} results found`
+                    : 'No messages found'}
+            </span>
+            <button onClick={clearSearch} className="text-sm text-yellow-700 hover:text-yellow-900">
+              Clear
+            </button>
+          </div>
+          {searchResults.length > 0 && (
+            <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto">
+              {searchResults.map((result) => (
+                <li key={result.id}>
+                  <button
+                    type="button"
+                    onClick={() => openSearchResult(result)}
+                    className="w-full rounded px-2 py-1 text-left text-sm hover:bg-yellow-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-yellow-700"
+                  >
+                    <span className="block truncate">{result.content}</span>
+                    <time className="text-xs text-yellow-800" dateTime={new Date(result.createdAt).toISOString()}>
+                      {new Date(result.createdAt).toLocaleString()}
+                    </time>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {/* Report feedback banner */}
+      {reportSuccess && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center justify-between border-b border-green-200 bg-green-50 px-4 py-2 text-sm text-green-800"
+        >
+          <span>{reportSuccess}</span>
+          <button
+            type="button"
+            onClick={() => setReportSuccess(null)}
+            className="text-xs font-medium text-green-700 hover:text-green-900"
+          >
+            Dismiss
           </button>
         </div>
       )}
@@ -205,20 +374,37 @@ export default function ChatWindow({
         onScroll={handleScroll}
         className="flex-1 overflow-y-auto px-6 py-4 space-y-4"
       >
+        {error ? (
+          <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-center">
+            <p className="text-sm text-red-800" role="alert">{error}</p>
+            {onRetry && (
+              <button onClick={onRetry} className="mt-3 rounded bg-red-600 px-3 py-1.5 text-sm text-white hover:bg-red-700">
+                Retry
+              </button>
+            )}
+          </div>
+        ) : null}
+        {isLoading && messages.length === 0 && (
+          <div className="py-8 text-center text-sm text-gray-500">Loading messages...</div>
+        )}
+        {!isLoading && !error && messages.length === 0 && (
+          <div className="py-8 text-center text-sm text-gray-500">No messages yet. Send the first message.</div>
+        )}
         {isLoading && hasMore && (
           <div className="text-center py-2">
             <div className="inline-block w-6 h-6 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" />
           </div>
         )}
 
-        {messages.map((msg) => {
+        {visibleMessages.map((msg) => {
           const own = isOwnMessage(msg);
           const showPicker = showEmojiPicker === msg.id;
 
           return (
             <div
               key={msg.id}
-              className={`flex ${own ? 'justify-end' : 'justify-start'} group`}
+              data-message-id={msg.id}
+              className={`flex ${own ? 'justify-end' : 'justify-start'} group ${highlightedMessageId === msg.id ? 'rounded-xl ring-4 ring-yellow-400' : ''}`}
             >
               <div className={`max-w-[70%] ${own ? 'bg-blue-500 text-white' : 'bg-white text-gray-900'} rounded-2xl px-4 py-2.5 shadow-sm relative`}>
                 {/* Edit mode */}
@@ -313,7 +499,13 @@ export default function ChatWindow({
                       </>
                     )}
                     {onReport && (
-                      <button onClick={() => onReport(msg.id)} className="p-1 hover:bg-gray-100 rounded text-gray-500">
+                      <button
+                        type="button"
+                        onClick={() => openReportDialog(msg)}
+                        aria-label="Report message"
+                        title="Report message"
+                        className="p-1 hover:bg-gray-100 rounded text-gray-500"
+                      >
                         ⚠️
                       </button>
                     )}
@@ -356,35 +548,13 @@ export default function ChatWindow({
       </div>
 
       {/* Input Area  */}
-      <div className="px-6 py-4 bg-white border-t border-gray-200">
-        {selectedFile && (
-          <div className="flex items-center gap-2 mb-2 px-3 py-2 bg-gray-100 rounded-lg">
-            <span className="text-sm text-gray-600">📎 {selectedFile.name}</span>
-            <button onClick={() => setSelectedFile(null)} className="text-red-500 text-sm">✕</button>
-          </div>
-        )}
-
+      <div className="px-3 sm:px-6 py-3 sm:py-4 bg-white border-t border-gray-200">
+        {sendError && <p className="mb-2 text-sm text-red-700" role="alert">{sendError}</p>}
         <div className="flex items-end gap-2">
-          <input
-            type="file"
-            ref={fileInputRef}
-            onChange={(e) => e.target.files?.[0] && setSelectedFile(e.target.files[0])}
-            className="hidden"
-          />
-          
-          <button
-            onClick={() => fileInputRef.current?.click()}
-            className="p-2 text-gray-500 hover:bg-gray-100 rounded-lg transition-colors"
-          >
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13" />
-            </svg>
-          </button>
-
           <div className="flex-1 relative">
             <textarea
               value={input}
-              onChange={(e) => setInput(e.target.value)}
+              onChange={(e) => { setInput(e.target.value); onTyping(); }}
               onKeyDown={handleKeyDown}
               placeholder="Type a message..."
               rows={1}
@@ -395,7 +565,7 @@ export default function ChatWindow({
 
           <button
             onClick={handleSend}
-            disabled={!input.trim() && !selectedFile}
+            disabled={!input.trim()}
             className="p-2.5 bg-blue-500 text-white rounded-full hover:bg-blue-600 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
           >
             <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -403,7 +573,65 @@ export default function ChatWindow({
             </svg>
           </button>
         </div>
+        <p className="mt-2 text-xs text-gray-500">Attachments are not available yet.</p>
       </div>
+
+      <Dialog
+        open={reportingMessage !== null}
+        onOpenChange={(open) => {
+          if (!open) closeReportDialog();
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Report Message</DialogTitle>
+            <DialogDescription>
+              Tell us why you are reporting this message.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleReportSubmit} className="space-y-4">
+            {reportingMessage && (
+              <p className="rounded-md bg-gray-100 px-3 py-2 text-sm text-gray-700 line-clamp-3">
+                {reportingMessage.content}
+              </p>
+            )}
+            <div className="space-y-2">
+              <Label htmlFor="report-message-reason">Reason</Label>
+              <Textarea
+                id="report-message-reason"
+                value={reportReason}
+                onChange={(e) => setReportReason(e.target.value)}
+                placeholder="Describe the issue (e.g. spam, harassment, scam)..."
+                maxLength={1000}
+                disabled={isSubmittingReport}
+                required
+              />
+            </div>
+            {reportError && (
+              <p role="alert" className="text-sm text-red-600">
+                {reportError}
+              </p>
+            )}
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={closeReportDialog}
+                disabled={isSubmittingReport}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant="destructive"
+                disabled={isSubmittingReport || !reportReason.trim()}
+              >
+                {isSubmittingReport ? 'Submitting...' : 'Submit Report'}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

@@ -1,7 +1,7 @@
 # Contract upgrade strategy
 
 Issue #757. Applies to all 5 Rust/Soroban contracts: `contracts/escrow`,
-`agro-production/contract/registry`, `.../production_escrow`,
+`contracts/registry`, `.../production_escrow`,
 `.../investment_basket`, `.../governance`.
 
 ## Why this exists
@@ -206,3 +206,44 @@ equivalent completeness marker) gating the version flip.
   update_current_contract_wasm` call itself, which is Soroban's own
   documented primitive. Exercising a genuine WASM swap belongs in a
   testnet/integration deployment step.
+
+## 5. Bounded buyer-volume backfill (Issue #1279)
+
+Milestone authorization now reads `BuyerConfirmedVolume(campaign_id, buyer)`
+instead of scanning every ordinary order. For deployments upgraded from an
+older binary, confirmed contributions created before the new counters existed
+must be backfilled before their buyers can advance milestones:
+
+1. While paused (after step 4 above), the admin calls
+   `migrate_buyer_volume_batch(caller, limit)` repeatedly until it returns 0.
+   Each call inspects at most `min(limit, MAX_VOLUME_MIGRATION_BATCH)` ordinary
+   orders, starting from a persisted cursor. Only `Confirmed` orders are
+   counted, using their gross `amount`; a per-order marker makes replays
+   no-ops.
+2. The admin likewise calls `migrate_split_volume_batch(caller, limit)` until
+   it returns 0. For a confirmed split order, each participant's own
+   confirmed share is credited to that participant; unconfirmed/withdrawn
+   shares are ignored. A per-split-order marker makes replays no-ops.
+3. Governance verifies the counters with `get_buyer_confirmed_volume`, then
+   calls `unpause`. No arbitrary scan cap is used in authorization: the
+   cursors are explicit, resumable and cover the full legacy history.
+
+New confirmations update the counter exactly once at confirmation time, so
+backfill and live updates cannot double-count the same order or share.
+
+## 6. Bounded order-index migration (Issue #1573)
+
+`contracts/escrow` previously appended every order id to unbounded persistent
+`BuyerOrders(addr)` and `FarmerOrders(addr)` vectors. The new code writes each
+order id to a bounded indexed key (`BuyerOrderAt(addr, idx)` / `FarmerOrderAt`)
+with an O(1) per-write cost independent of account history.
+
+**New deployments** (deployed from this WASM or later) never write to the
+legacy vectors; they use the indexed keys from the first order onwards.
+
+**Upgraded deployments** (live contracts with existing history in the legacy
+vectors) must run `migrate_order_indexes` per account after upgrade:
+
+1. Call `migrate_order_indexes(caller, account, is_buyer, limit)` repeatedly until it returns `0` for each account that has existing history in the old `BuyerOrders` / `FarmerOrders` vectors. The call is governance-gated (admin-only before governance is set, governance-only once set), bounded at `MAX_MIGRATION_BATCH` (50) entries per transaction, and persists a continuation cursor (`BuyerOrderMigrationCursor` / `FarmerOrderMigrationCursor`). On the first batch it reserves space by advancing the indexed count past any pre-migration new-path entries so interleaved writes cannot create gaps or duplicate indexes. Once complete it removes the obsolete legacy vector and writes an idempotent `BuyerOrderMigrationDone` / `FarmerOrderMigrationDone` marker, extending TTL for all index entries, counts, cursors, and completion markers.
+2. Both the paged getters (`get_orders_by_buyer_page`, `get_orders_by_farmer_page`) and the legacy getters (`get_orders_by_buyer`, `get_orders_by_farmer`) stay in sync with indexed writes and migrated history. Prefer the paged getters for accounts with large histories.
+3. Once all accounts are migrated and verified, governance can unpause.

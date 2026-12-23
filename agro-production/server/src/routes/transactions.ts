@@ -1,4 +1,4 @@
-import { Router, type Request, type Response } from 'express';
+import { Router, type Response } from 'express';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../db/client.js';
 import {
@@ -16,9 +16,14 @@ import {
   TransactionStatusUpdateSchema,
   TransactionReconciliationResponseSchema,
 } from '../schemas/transaction.js';
-import type { TransactionStatus } from '../schemas/transaction.js';
-import { broadcast } from '../services/wsServer.js';
+import type {
+  TransactionIntentCreate,
+  TransactionStatus,
+  TransactionStatusUpdate,
+} from '../schemas/transaction.js';
+import { broadcastTo } from '../services/wsServer.js';
 import { reconcileTransaction } from '../services/transactionReconciler.js';
+import { asyncHandler } from '../middleware/asyncHandler.js';
 
 const router = Router();
 
@@ -26,10 +31,10 @@ const VALID_TRANSITIONS: Record<
   TransactionStatus,
   readonly TransactionStatus[]
 > = {
-  awaiting_signature: ['submitted', 'failed'],
-  submitted: ['confirmed', 'failed'],
-  confirmed: ['indexed', 'failed'],
-  indexed: [],
+  awaiting_signature: ['submitted', 'indexed', 'failed'],
+  submitted: ['indexed', 'confirmed', 'failed'],
+  indexed: ['confirmed', 'failed'],
+  confirmed: [],
   failed: [],
 };
 
@@ -64,17 +69,22 @@ router.post(
   requireWallet,
   writeLimiter,
   validateBody(TransactionIntentCreateSchema),
-  async (req: WalletRequest, res: Response) => {
+  asyncHandler(async (req: WalletRequest, res: Response) => {
     const { requestId, txHash, walletAddress, eventType, campaignId } =
-      req.body;
+      req.body as TransactionIntentCreate;
 
     if (req.walletAddress !== walletAddress) {
       problemDetail(res, req, 403, 'Forbidden', 'Wallet address mismatch');
       return;
     }
 
+    // Scope the idempotency lookup to the authenticated wallet so a cross-wallet
+    // requestId or txHash collision never leaks foreign transaction data.
     const existing = await prisma.transaction.findFirst({
-      where: { OR: [{ id: requestId }, { txHash }] },
+      where: {
+        walletAddress,
+        OR: [{ id: requestId }, { txHash }],
+      },
     });
 
     if (existing) {
@@ -84,6 +94,20 @@ router.post(
         200,
         txToResponse(existing, walletAddress),
       );
+      return;
+    }
+
+    // If a globally unique constraint fires (another wallet owns the same
+    // requestId or txHash) we return 409 without revealing the foreign record.
+    const globalConflict = requestId || txHash
+      ? await prisma.transaction.findFirst({
+          where: { OR: [{ id: requestId }, { txHash }] },
+          select: { id: true },
+        })
+      : null;
+
+    if (globalConflict) {
+      problemDetail(res, req, 409, 'Conflict', 'Request ID or transaction hash already exists');
       return;
     }
 
@@ -102,26 +126,31 @@ router.post(
     });
 
     const response = txToResponse(tx, walletAddress);
-    broadcast('transaction.status', {
+    // Issue #1065: status updates are addressed to the owning wallet only and
+    // carry no wallet address — unauthenticated sockets receive nothing.
+    broadcastTo(walletAddress, 'transaction.status', {
       requestId: response.requestId,
       txHash: response.txHash,
-      walletAddress: response.walletAddress,
       status: response.status,
     });
 
     jsonValidated(res, TransactionStatusResponseSchema, 201, response);
-  },
+  }),
 );
 
 router.get(
   '/transactions/:requestId',
+  requireWallet,
   validateParams(TransactionRequestIdParamSchema),
-  async (req: Request, res: Response) => {
+  asyncHandler(async (req: WalletRequest, res: Response) => {
     const tx = await prisma.transaction.findUnique({
       where: { id: req.params.requestId },
     });
 
-    if (!tx) {
+    // Issue #1065: require ownership on reads so wallets cannot read each
+    // other's transactions by guessing request IDs. A foreign transaction
+    // responds with 404 so existence is not revealed.
+    if (!tx || tx.walletAddress !== req.walletAddress) {
       problemDetail(
         res,
         req,
@@ -133,13 +162,13 @@ router.get(
     }
 
     jsonValidated(res, TransactionStatusResponseSchema, 200, txToResponse(tx));
-  },
+  }),
 );
 
 router.get(
   '/transactions',
   requireWallet,
-  async (req: WalletRequest, res: Response) => {
+  asyncHandler(async (req: WalletRequest, res: Response) => {
     const walletAddress = req.walletAddress!;
 
     const transactions = await prisma.transaction.findMany({
@@ -150,7 +179,7 @@ router.get(
 
     const results = transactions.map((tx) => txToResponse(tx, walletAddress));
     jsonValidated(res, TransactionStatusResponseSchema.array(), 200, results);
-  },
+  }),
 );
 
 router.patch(
@@ -159,8 +188,8 @@ router.patch(
   writeLimiter,
   validateParams(TransactionRequestIdParamSchema),
   validateBody(TransactionStatusUpdateSchema),
-  async (req: WalletRequest, res: Response) => {
-    const { status: newStatus, message } = req.body;
+  asyncHandler(async (req: WalletRequest, res: Response) => {
+    const { status: newStatus, message } = req.body as TransactionStatusUpdate;
 
     const tx = await prisma.transaction.findUnique({
       where: { id: req.params.requestId },
@@ -222,27 +251,31 @@ router.patch(
     });
 
     const response = txToResponse(updated);
-    broadcast('transaction.status', {
+    // Issue #1065: owner-only status delivery with no wallet address in the
+    // payload — the target is the transaction's own wallet.
+    broadcastTo(updated.walletAddress ?? '', 'transaction.status', {
       requestId: response.requestId,
       txHash: response.txHash,
-      walletAddress: response.walletAddress,
       status: response.status,
       previousStatus: currentStatus,
     });
 
     jsonValidated(res, TransactionStatusResponseSchema, 200, response);
-  },
+  }),
 );
 
 router.get(
   '/transactions/:requestId/reconcile',
+  requireWallet,
   validateParams(TransactionRequestIdParamSchema),
-  async (req: Request, res: Response) => {
+  asyncHandler(async (req: WalletRequest, res: Response) => {
     const tx = await prisma.transaction.findUnique({
       where: { id: req.params.requestId },
     });
 
-    if (!tx) {
+    // Issue #1065: reconcile reads are owner-gated like status reads, and a
+    // foreign transaction answers 404 to avoid leaking existence.
+    if (!tx || tx.walletAddress !== req.walletAddress) {
       problemDetail(
         res,
         req,
@@ -266,7 +299,7 @@ router.get(
       createdAt: tx.processedAt.toISOString(),
       updatedAt: tx.processedAt.toISOString(),
     });
-  },
+  }),
 );
 
 export default router;

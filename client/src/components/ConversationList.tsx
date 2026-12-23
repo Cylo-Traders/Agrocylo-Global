@@ -1,20 +1,26 @@
 import React from 'react';
-import type { Conversation } from '../types/messaging';
+import { normalizeParticipantId, type Conversation } from '../types/messaging';
 
 interface ConversationListProps {
   conversations: Conversation[];
+  currentUserId: string;
   activeId?: string;
+  isLoading?: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   onSelect: (id: string) => void;
   onArchive?: (id: string) => void;
-  onMute?: (id: string) => void;
 }
 
 export default function ConversationList({
   conversations,
+  currentUserId,
   activeId,
+  isLoading = false,
+  error = null,
+  onRetry,
   onSelect,
   onArchive,
-  onMute,
 }: ConversationListProps) {
   const formatTime = (date: Date) => {
     const now = new Date();
@@ -31,21 +37,38 @@ export default function ConversationList({
   };
 
   return (
-    <div className="w-full h-full bg-white border-r border-gray-200 flex flex-col">
+    <div className="w-full min-w-0 h-full bg-white md:border-r md:border-gray-200 flex flex-col overflow-hidden">
       <div className="p-4 border-b border-gray-200">
         <h2 className="text-lg font-semibold text-gray-900">Messages</h2>
         <p className="text-sm text-gray-500 mt-1">{conversations.length} conversations</p>
       </div>
 
       <div className="flex-1 overflow-y-auto">
-        {conversations.length === 0 ? (
+        {error ? (
+          <div className="p-8 text-center">
+            <p className="text-sm text-red-700" role="alert">{error}</p>
+            {onRetry && (
+              <button onClick={onRetry} className="mt-3 rounded bg-blue-600 px-3 py-1.5 text-sm text-white hover:bg-blue-700">
+                Retry
+              </button>
+            )}
+          </div>
+        ) : isLoading && conversations.length === 0 ? (
+          <div className="p-8 text-center text-gray-400">
+            <p>Loading conversations...</p>
+          </div>
+        ) : conversations.length === 0 ? (
           <div className="p-8 text-center text-gray-400">
             <p>No conversations yet</p>
-            <p className="text-sm mt-1">Start trading to chat with buyers/sellers</p>
+            <p className="text-sm mt-1">Open an active campaign/order to start a supported conversation.</p>
           </div>
         ) : (
           conversations.map((conv) => {
-            const otherParticipant = conv.participants.find(p => p.id !== 'current-user');
+            const otherParticipant = currentUserId
+              ? conv.participants.find(
+                  (participant) => normalizeParticipantId(participant.id) !== currentUserId,
+                )
+              : undefined;
             const isActive = conv.id === activeId;
             const isUnread = conv.unreadCount > 0;
 
@@ -99,8 +122,21 @@ export default function ConversationList({
                           </svg>
                         </span>
                       )}
-                      {otherParticipant?.role === 'seller' && (
-                        <span className="px-1.5 py-0.5 bg-green-100 text-green-700 text-xs rounded">Seller</span>
+                      {onArchive && (
+                        <button
+                          type="button"
+                          aria-label={`Archive conversation with ${otherParticipant?.name || 'Unknown'}`}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onArchive(conv.id);
+                          }}
+                          className="ml-auto text-xs text-gray-500 hover:text-gray-900 underline"
+                        >
+                          Archive
+                        </button>
+                      )}
+                      {otherParticipant?.role === 'farmer' && (
+                        <span className="px-1.5 py-0.5 bg-green-100 text-green-700 text-xs rounded">Farmer</span>
                       )}
                     </div>
                   </div>
