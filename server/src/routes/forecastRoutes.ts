@@ -67,8 +67,18 @@ router.get(
         ];
       });
 
+      const cropPlanWhere: Prisma.CropPlanWhereInput = {
+        farmerWallet: req.walletAddress as string,
+      };
+      if (crop) {
+        cropPlanWhere.cropName = { equals: crop, mode: 'insensitive' };
+      }
+      if (region) {
+        cropPlanWhere.region = { equals: region, mode: 'insensitive' };
+      }
+
       const cropPlans = await prisma.cropPlan.findMany({
-        where: { farmerWallet: req.walletAddress as string },
+        where: cropPlanWhere,
         orderBy: [{ expectedHarvestStart: 'asc' }, { id: 'asc' }],
         take: MAX_OBSERVATIONS,
         select: {
@@ -88,6 +98,8 @@ router.get(
         return [
           {
             season: `${plan.cropName} ${seasonFor(harvest)}`,
+            crop: plan.cropName,
+            region: plan.region ?? null,
             estimated,
             actual: null,
             observedAt: plan.createdAt.toISOString(),
