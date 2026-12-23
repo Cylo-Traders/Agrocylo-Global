@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from "react";
 import Wrapper from "@/components/shared/wrapper";
+import { apiRequest, ApiRequestError } from "@/lib/apiHelper";
 import { Button } from "@/components/ui/button";
 import { Calendar, Sprout, Bell, BarChart2, Plus } from "lucide-react";
 
@@ -45,6 +46,9 @@ export default function CropPlansPage() {
   const [reminderDaysBefore, setReminderDaysBefore] = useState("7");
   const [formError, setFormError] = useState("");
   const [formSuccess, setFormSuccess] = useState("");
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [reminderPending, setReminderPending] = useState<string | null>(null);
+  const [reminderErrors, setReminderErrors] = useState<Record<string, string>>({});
 
   const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000";
 
@@ -53,7 +57,8 @@ export default function CropPlansPage() {
       const res = await fetch(`${API_BASE}/crop-plans`);
       if (res.ok) {
         const data = await res.json();
-        setPlans(data);
+        setPlans(Array.isArray(data) ? data : (data.items ?? []));
+        setNextCursor(res.headers.get("X-Next-Cursor"));
       }
     } catch {
       // Backend offline or local fallback
@@ -76,6 +81,42 @@ export default function CropPlansPage() {
     fetchPlans();
     fetchAggregates();
   }, []);
+
+  const loadMorePlans = async () => {
+    if (!nextCursor) return;
+    try {
+      const res = await fetch(`${API_BASE}/crop-plans?cursor=${encodeURIComponent(nextCursor)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const incoming: CropPlan[] = Array.isArray(data) ? data : (data.items ?? []);
+      setPlans((prev) => {
+        const seen = new Set(prev.map((plan) => plan.id));
+        return [...prev, ...incoming.filter((plan) => !seen.has(plan.id))];
+      });
+      setNextCursor(res.headers.get("X-Next-Cursor"));
+    } catch {
+      setFormError("Could not load more crop plans.");
+    }
+  };
+
+  const sendReminder = async (plan: CropPlan) => {
+    if (reminderPending === plan.id || plan.reminderSent) return;
+    setReminderPending(plan.id);
+    setReminderErrors((prev) => {
+      const next = { ...prev };
+      delete next[plan.id];
+      return next;
+    });
+    try {
+      await apiRequest(`/crop-plans/${plan.id}/reminder`, { method: "POST" });
+      setPlans((prev) => prev.map((p) => (p.id === plan.id ? { ...p, reminderSent: true } : p)));
+    } catch (err) {
+      const message = err instanceof ApiRequestError ? err.message : "Could not send reminder.";
+      setReminderErrors((prev) => ({ ...prev, [plan.id]: message }));
+    } finally {
+      setReminderPending(null);
+    }
+  };
 
   const handleSubmitPlan = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -315,6 +356,7 @@ export default function CropPlansPage() {
                         <span className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-full bg-primary/10 text-primary font-medium">
                           <Bell className="size-3" />
                           {p.reminderDaysBefore}d reminder
+                          {p.reminderSent ? " · Sent" : ""}
                         </span>
                       </div>
                       <div className="text-sm space-y-1 text-muted-foreground">
@@ -324,6 +366,17 @@ export default function CropPlansPage() {
                           <p><span className="font-medium text-foreground">Est. Volume:</span> {p.expectedVolume} {p.unit}</p>
                         )}
                       </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={p.reminderSent || reminderPending === p.id}
+                          onClick={() => sendReminder(p)}
+                        >
+                          {p.reminderSent ? "Reminder sent" : reminderPending === p.id ? "Sending..." : "Send harvest reminder"}
+                        </Button>
+                      </div>
+                      {reminderErrors[p.id] && <p className="text-xs text-destructive">{reminderErrors[p.id]}</p>}
                     </div>
                   ))}
                 </div>
@@ -362,6 +415,9 @@ export default function CropPlansPage() {
           </div>
         )}
       </Wrapper>
+      {nextCursor && (
+        <div className="mt-6 text-center"><Button variant="outline" onClick={loadMorePlans}>Load more plans</Button></div>
+      )}
     </div>
   );
 }

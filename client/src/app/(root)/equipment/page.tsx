@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from "react";
 import Wrapper from "@/components/shared/wrapper";
+import { apiRequest, ApiRequestError } from "@/lib/apiHelper";
 import { Button } from "@/components/ui/button";
 import { Wrench, Sprout, ShieldCheck, RefreshCw, Plus } from "lucide-react";
 
@@ -56,16 +57,21 @@ export default function EquipmentPage() {
 
   // Return Action State
   const [returningRentalId, setReturningRentalId] = useState<string | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [actionError, setActionError] = useState("");
 
   const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000";
 
   const fetchListings = async () => {
     try {
-      const url = filterType === "ALL" ? `${API_BASE}/equipment/listings` : `${API_BASE}/equipment/listings?listingType=${filterType}`;
-      const res = await fetch(url);
+      const params = new URLSearchParams();
+      if (filterType !== "ALL") params.set("listingType", filterType);
+      const query = params.toString() ? `?${params.toString()}` : "";
+      const res = await fetch(`${API_BASE}/equipment/listings${query}`);
       if (res.ok) {
         const data = await res.json();
-        setListings(data);
+        setListings(Array.isArray(data) ? data : (data.items ?? []));
+        setNextCursor(res.headers.get("X-Next-Cursor"));
       }
     } catch {
       // API fallback
@@ -76,10 +82,35 @@ export default function EquipmentPage() {
     fetchListings();
   }, [filterType]);
 
+  const loadMoreListings = async () => {
+    if (!nextCursor) return;
+    try {
+      const query = filterType === "ALL" ? "" : `?listingType=${filterType}&`;
+      const sep = query ? "&" : "?";
+      const res = await fetch(`${API_BASE}/equipment/listings${query}${sep}cursor=${encodeURIComponent(nextCursor)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const incoming: EquipmentListing[] = Array.isArray(data) ? data : (data.items ?? []);
+      setListings((prev) => {
+        const seen = new Set(prev.map((item) => item.id));
+        return [...prev, ...incoming.filter((item) => !seen.has(item.id))];
+      });
+      setNextCursor(res.headers.get("X-Next-Cursor"));
+    } catch {
+      setActionError("Could not load more listings.");
+    }
+  };
+
+  const messageFromError = (err: unknown) =>
+    err instanceof ApiRequestError
+      ? `${err.status === 401 || err.status === 403 ? "Authentication required: " : ""}${err.message}`
+      : "Network error. Could not connect to backend server.";
+
   const handleCreateListing = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError("");
     setFormSuccess("");
+    setActionError("");
 
     if (!ownerWallet || !title || !pricePerUnit) {
       setFormError("Owner Wallet, Title, and Price are required.");
@@ -88,10 +119,9 @@ export default function EquipmentPage() {
 
     setLoading(true);
     try {
-      const res = await fetch(`${API_BASE}/equipment/listings`, {
+      await apiRequest("/equipment/listings", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+        body: {
           ownerWallet,
           title,
           description,
@@ -100,22 +130,16 @@ export default function EquipmentPage() {
           depositAmount: parseFloat(depositAmount || "0"),
           currency,
           unit,
-        }),
+        },
       });
-
-      if (res.ok) {
-        setFormSuccess("Listing created successfully!");
-        setTitle("");
-        setDescription("");
-        setPricePerUnit("");
-        setDepositAmount("0");
-        fetchListings();
-      } else {
-        const err = await res.json();
-        setFormError(err.detail || "Failed to create listing");
-      }
-    } catch {
-      setFormError("Network error. Could not connect to backend server.");
+      setFormSuccess("Listing created successfully!");
+      setTitle("");
+      setDescription("");
+      setPricePerUnit("");
+      setDepositAmount("0");
+      fetchListings();
+    } catch (err) {
+      setFormError(messageFromError(err));
     } finally {
       setLoading(false);
     }
@@ -123,60 +147,43 @@ export default function EquipmentPage() {
 
   const handleRentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setActionError("");
     if (!rentingListing || !renterWallet || !startDate || !endDate) return;
 
     try {
-      const res = await fetch(`${API_BASE}/equipment/rent`, {
+      await apiRequest("/equipment/rent", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          listingId: rentingListing.id,
-          renterWallet,
-          startDate,
-          endDate,
-        }),
+        body: { listingId: rentingListing.id, renterWallet, startDate, endDate },
       });
-
-      if (res.ok) {
-        alert("Equipment rented successfully! Deposit held in escrow.");
-        setRentingListing(null);
-        setRenterWallet("");
-        setStartDate("");
-        setEndDate("");
-        fetchListings();
-      } else {
-        const err = await res.json();
-        alert(err.detail || "Rental request failed.");
-      }
-    } catch {
-      alert("Network error.");
+      setFormSuccess("Equipment rented successfully! Deposit held in escrow.");
+      setRentingListing(null);
+      setRenterWallet("");
+      setStartDate("");
+      setEndDate("");
+      fetchListings();
+    } catch (err) {
+      setActionError(messageFromError(err));
     }
   };
 
   const handleReturnEquipment = async (rentalId: string) => {
+    setActionError("");
     try {
-      const res = await fetch(`${API_BASE}/equipment/rentals/${rentalId}/return`, {
+      const data = await apiRequest<{ message?: string }>(`/equipment/rentals/${rentalId}/return`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ confirmCondition: true }),
+        body: { confirmCondition: true },
       });
-
-      if (res.ok) {
-        const data = await res.json();
-        alert(data.message || "Equipment returned and deposit refunded!");
-        fetchListings();
-      } else {
-        const err = await res.json();
-        alert(err.detail || "Return action failed.");
-      }
-    } catch {
-      alert("Network error.");
+      setFormSuccess(data.message || "Equipment returned and deposit refunded!");
+      fetchListings();
+    } catch (err) {
+      setActionError(messageFromError(err));
     }
   };
 
   return (
     <div className="min-h-screen pb-16 pt-28">
       <Wrapper>
+        {actionError && <p className="text-sm text-destructive mb-4" role="alert">{actionError}</p>}
         {/* Banner highlighting farmer-to-farmer non-edible marketplace */}
         <div className="mb-8 rounded-3xl bg-gradient-to-r from-amber-500/10 via-amber-500/5 to-transparent p-6 border border-amber-500/20">
           <div className="flex items-center gap-3 text-amber-600 font-semibold mb-2">
@@ -420,6 +427,9 @@ export default function EquipmentPage() {
               </form>
             </div>
           </div>
+        )}
+        {nextCursor && (
+          <div className="mt-6 text-center"><Button variant="outline" onClick={loadMoreListings}>Load more listings</Button></div>
         )}
       </Wrapper>
     </div>
