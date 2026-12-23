@@ -134,3 +134,201 @@ describe("EquipmentPage rentals (#1597)", () => {
     expect(within(row).queryByRole("button", { name: /return & refund/i })).toBeNull();
   });
 });
+
+describe("EquipmentPage wallet session isolation (#1658)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    wallet.address = null;
+    wallet.authenticated = false;
+    vi.spyOn(window, "alert").mockImplementation(() => {});
+  });
+
+  it("clears private rentals on disconnect and does not leak them when another wallet fails to load", async () => {
+    wallet.address = LISTER;
+    wallet.authenticated = true;
+    let shouldFail = false;
+
+    route({
+      "GET /equipment/listings": [publicListing],
+      "GET /equipment/rentals": () => {
+        if (shouldFail) throw new Error("Rentals unavailable for new wallet");
+        return [myRental({ id: "er-wallet-a", listingTitle: "Wallet A Tractor" })];
+      },
+    });
+
+    const { rerender } = render(<EquipmentPage />);
+    expect(await screen.findByTestId("my-rental-er-wallet-a")).toBeInTheDocument();
+
+    // Disconnect wallet
+    wallet.address = null;
+    wallet.authenticated = false;
+    rerender(<EquipmentPage />);
+
+    expect(screen.queryByTestId("my-rental-er-wallet-a")).toBeNull();
+    expect(screen.queryByText("Your Rentals")).toBeNull();
+
+    // Connect wallet B whose request fails
+    shouldFail = true;
+    wallet.address = RENTER;
+    wallet.authenticated = true;
+    rerender(<EquipmentPage />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Rentals unavailable for new wallet");
+    expect(screen.queryByTestId("my-rental-er-wallet-a")).toBeNull();
+  });
+
+  it("clears previous wallet rentals on direct wallet switch and ignores stale responses from earlier wallet", async () => {
+    wallet.address = LISTER;
+    wallet.authenticated = true;
+
+    let resolveWalletA!: (value: unknown) => void;
+    let resolveWalletB!: (value: unknown) => void;
+    let callCount = 0;
+
+    route({
+      "GET /equipment/listings": [publicListing],
+      "GET /equipment/rentals": () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise((resolve) => {
+            resolveWalletA = resolve;
+          });
+        }
+        return new Promise((resolve) => {
+          resolveWalletB = resolve;
+        });
+      },
+    });
+
+    const { rerender } = render(<EquipmentPage />);
+    expect(await screen.findByText("Loading your rentals...")).toBeInTheDocument();
+
+    // Switch directly to wallet B before wallet A's request resolves
+    wallet.address = RENTER;
+    wallet.authenticated = true;
+    rerender(<EquipmentPage />);
+
+    // Wallet A resolves late — must be ignored
+    resolveWalletA([myRental({ id: "er-stale-a", listingTitle: "Stale Wallet A Rental" })]);
+    await waitFor(() => expect(callCount).toBe(2));
+    expect(screen.queryByTestId("my-rental-er-stale-a")).toBeNull();
+
+    // Wallet B resolves
+    resolveWalletB([myRental({ id: "er-fresh-b", listingTitle: "Wallet B Sprayer", role: "RENTER", canReturn: false })]);
+    expect(await screen.findByTestId("my-rental-er-fresh-b")).toBeInTheDocument();
+    expect(screen.queryByTestId("my-rental-er-stale-a")).toBeNull();
+  });
+
+  it("clears previous wallet rentals immediately when switching to a wallet whose request fails", async () => {
+    wallet.address = LISTER;
+    wallet.authenticated = true;
+
+    let currentCall = 0;
+    route({
+      "GET /equipment/listings": [publicListing],
+      "GET /equipment/rentals": () => {
+        currentCall += 1;
+        if (currentCall === 1) {
+          return [myRental({ id: "er-old", listingTitle: "Old Wallet Tractor" })];
+        }
+        throw new Error("Unauthorized for switched wallet");
+      },
+    });
+
+    const { rerender } = render(<EquipmentPage />);
+    expect(await screen.findByTestId("my-rental-er-old")).toBeInTheDocument();
+
+    wallet.address = RENTER;
+    wallet.authenticated = true;
+    rerender(<EquipmentPage />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Unauthorized for switched wallet");
+    expect(screen.queryByTestId("my-rental-er-old")).toBeNull();
+  });
+});
+
+describe("EquipmentPage listing discovery states (#1661)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    wallet.address = null;
+    wallet.authenticated = false;
+    vi.spyOn(window, "alert").mockImplementation(() => {});
+  });
+
+  it("shows loading state while fetching and renders listings on success", async () => {
+    let resolveListings!: (value: unknown) => void;
+    route({
+      "GET /equipment/listings": () =>
+        new Promise((resolve) => {
+          resolveListings = resolve;
+        }),
+    });
+
+    render(<EquipmentPage />);
+
+    expect(screen.getByRole("status")).toHaveTextContent("Loading listings...");
+    expect(screen.queryByText(/No listings found/i)).toBeNull();
+
+    resolveListings([publicListing]);
+
+    expect(await screen.findByText("Tractor")).toBeInTheDocument();
+    expect(screen.queryByText("Loading listings...")).toBeNull();
+  });
+
+  it("shows actionable error with retry and never renders empty state on failure", async () => {
+    let attempts = 0;
+    route({
+      "GET /equipment/listings": () => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("Backend temporarily unavailable");
+        }
+        return [publicListing];
+      },
+    });
+
+    render(<EquipmentPage />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Backend temporarily unavailable");
+    expect(screen.queryByText(/No listings found/i)).toBeNull();
+
+    fireEvent.click(within(alert).getByRole("button", { name: /retry/i }));
+
+    expect(await screen.findByText("Tractor")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows empty state only when listing request succeeds with zero items", async () => {
+    route({ "GET /equipment/listings": [] });
+
+    render(<EquipmentPage />);
+
+    expect(await screen.findByText("No listings found in this category.")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows loading and error states when changing category filters", async () => {
+    let rejectSeed!: (err: Error) => void;
+    route({
+      "GET /equipment/listings": [publicListing],
+      "GET /equipment/listings?listingType=SEED": () =>
+        new Promise((_resolve, reject) => {
+          rejectSeed = reject;
+        }),
+    });
+
+    render(<EquipmentPage />);
+    expect(await screen.findByText("Tractor")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /^SEED$/i }));
+
+    expect(screen.getByRole("status")).toHaveTextContent("Loading listings...");
+    expect(screen.queryByText("Tractor")).toBeNull();
+
+    rejectSeed(new Error("Seed listings query failed"));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Seed listings query failed");
+    expect(screen.queryByText(/No listings found/i)).toBeNull();
+  });
+});

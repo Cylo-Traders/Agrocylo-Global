@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import Wrapper from "@/components/shared/wrapper";
 import { Button } from "@/components/ui/button";
 import { Wrench, ShieldCheck, RefreshCw, Plus, CalendarDays } from "lucide-react";
@@ -28,14 +28,22 @@ function formatDate(value: string): string {
 export default function EquipmentPage() {
   const { address, authenticated } = useWallet();
   const [listings, setListings] = useState<EquipmentListing[]>([]);
+  const [listingsLoading, setListingsLoading] = useState(true);
+  const [listingsError, setListingsError] = useState("");
   // Private rental view (renter / lister only) — status and return actions
   // are not part of the public listing payload (#1597).
   const [myRentals, setMyRentals] = useState<MyEquipmentRental[]>([]);
+  const [myRentalsLoading, setMyRentalsLoading] = useState(false);
   const [myRentalsError, setMyRentalsError] = useState("");
   const [filterType, setFilterType] = useState<string>("ALL");
   const [loading, setLoading] = useState(false);
   const [formError, setFormError] = useState("");
   const [formSuccess, setFormSuccess] = useState("");
+  const listingsRequestIdRef = useRef(0);
+  const myRentalsRequestIdRef = useRef(0);
+  const activeWalletKeyRef = useRef<string | null>(
+    authenticated && address ? address : null,
+  );
 
   // Create Listing Form
   const [ownerWallet, setOwnerWallet] = useState("");
@@ -57,33 +65,72 @@ export default function EquipmentPage() {
   const [returningRentalId, setReturningRentalId] = useState<string | null>(null);
 
   const fetchListings = useCallback(async () => {
+    const requestId = ++listingsRequestIdRef.current;
+    setListingsLoading(true);
+    setListingsError("");
     try {
       const data = await fetchEquipmentListings(
         filterType === "ALL" ? undefined : (filterType as ListingType),
       );
+      if (listingsRequestIdRef.current !== requestId) return;
       setListings(data);
-    } catch {
-      // API fallback
+    } catch (err) {
+      if (listingsRequestIdRef.current !== requestId) return;
+      setListings([]);
+      setListingsError(errorMessage(err, "Could not load equipment listings."));
+    } finally {
+      if (listingsRequestIdRef.current === requestId) {
+        setListingsLoading(false);
+      }
     }
   }, [filterType]);
 
   const fetchMyRentals = useCallback(async () => {
-    // Signed-out viewers never render this section, so nothing to clear.
-    if (!authenticated || !address) return;
+    const walletKey = authenticated && address ? address : null;
+    const requestId = ++myRentalsRequestIdRef.current;
+
+    if (!walletKey) {
+      activeWalletKeyRef.current = null;
+      setMyRentals([]);
+      setMyRentalsError("");
+      setMyRentalsLoading(false);
+      return;
+    }
+
+    if (activeWalletKeyRef.current !== walletKey) {
+      activeWalletKeyRef.current = walletKey;
+      setMyRentals([]);
+    }
+
+    setMyRentalsLoading(true);
+    setMyRentalsError("");
     try {
-      setMyRentals(await fetchMyEquipmentRentals());
+      const data = await fetchMyEquipmentRentals();
+      if (myRentalsRequestIdRef.current !== requestId) return;
+      setMyRentals(data);
       setMyRentalsError("");
     } catch (err) {
+      if (myRentalsRequestIdRef.current !== requestId) return;
       setMyRentalsError(errorMessage(err, "Could not load your rentals."));
+    } finally {
+      if (myRentalsRequestIdRef.current === requestId) {
+        setMyRentalsLoading(false);
+      }
     }
   }, [address, authenticated]);
 
   useEffect(() => {
     void fetchListings();
+    return () => {
+      listingsRequestIdRef.current += 1;
+    };
   }, [fetchListings]);
 
   useEffect(() => {
     void fetchMyRentals();
+    return () => {
+      myRentalsRequestIdRef.current += 1;
+    };
   }, [fetchMyRentals]);
 
   const handleCreateListing = async (e: React.FormEvent) => {
@@ -291,10 +338,13 @@ export default function EquipmentPage() {
             {authenticated && (
               <section aria-labelledby="my-rentals-heading" className="rounded-2xl border border-border bg-card p-5 space-y-3">
                 <h2 id="my-rentals-heading" className="text-lg font-semibold">Your Rentals</h2>
+                {myRentalsLoading && myRentals.length === 0 && (
+                  <p role="status" className="text-sm text-muted-foreground">Loading your rentals...</p>
+                )}
                 {myRentalsError && (
                   <p role="alert" className="text-sm text-destructive">{myRentalsError}</p>
                 )}
-                {!myRentalsError && myRentals.length === 0 && (
+                {!myRentalsLoading && !myRentalsError && myRentals.length === 0 && (
                   <p className="text-sm text-muted-foreground">You have no rentals as a renter or lister.</p>
                 )}
                 {myRentals.map((r) => (
@@ -330,7 +380,24 @@ export default function EquipmentPage() {
             )}
 
             <h2 className="text-xl font-semibold mb-4">Available Inputs & Machinery</h2>
-            {listings.length === 0 ? (
+            {listingsLoading ? (
+              <div
+                role="status"
+                className="rounded-2xl border border-border bg-card p-8 text-center text-muted-foreground"
+              >
+                <p>Loading listings...</p>
+              </div>
+            ) : listingsError ? (
+              <div
+                role="alert"
+                className="rounded-2xl border border-destructive/30 bg-destructive/5 p-8 text-center space-y-3"
+              >
+                <p className="text-sm font-medium text-destructive">{listingsError}</p>
+                <Button variant="outline" size="sm" onClick={() => void fetchListings()}>
+                  Retry
+                </Button>
+              </div>
+            ) : listings.length === 0 ? (
               <div className="rounded-2xl border border-dashed border-border p-8 text-center text-muted-foreground">
                 <Wrench className="size-10 mx-auto mb-2 opacity-50" />
                 <p>No listings found in this category.</p>
