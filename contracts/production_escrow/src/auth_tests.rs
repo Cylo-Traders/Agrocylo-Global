@@ -7,15 +7,9 @@
 /// tree via `env.set_auths()` or the call must fail.
 extern crate std;
 
-use soroban_sdk::{
-    testutils::{Address as _, AuthorizedFunction, AuthorizedInvocation, Ledger, LedgerInfo},
-    token::{Client as TokenClient, StellarAssetClient},
-    Address, Env, IntoVal, Symbol, Vec,
-};
+use soroban_sdk::{testutils::Address as _, token::StellarAssetClient, Address, Env, Vec};
 
-use crate::{
-    CampaignStatus, EscrowError, ProductionEscrowContract, ProductionEscrowContractClient,
-};
+use crate::{ProductionEscrowContract, ProductionEscrowContractClient};
 
 // ---------------------------------------------------------------------------
 // Minimal harness — NO mock_all_auths
@@ -25,10 +19,7 @@ struct AuthTestEnv<'a> {
     env: Env,
     client: ProductionEscrowContractClient<'a>,
     token_id: Address,
-    contract_id: Address,
-    admin: Address,
     attester: Address,
-    fee_collector: Address,
     farmer: Address,
     investor: Address,
     buyer: Address,
@@ -68,17 +59,13 @@ fn setup_no_mock_auths() -> AuthTestEnv<'static> {
     // Drop the blanket mock — subsequent calls need explicit auths.
     env.set_auths(&[]);
 
-    let client: ProductionEscrowContractClient<'static> =
-        unsafe { std::mem::transmute(client) };
+    let client: ProductionEscrowContractClient<'static> = unsafe { std::mem::transmute(client) };
 
     AuthTestEnv {
         env,
         client,
         token_id,
-        contract_id,
-        admin,
         attester,
-        fee_collector,
         farmer,
         investor,
         buyer,
@@ -99,12 +86,9 @@ fn setup_no_mock_auths() -> AuthTestEnv<'static> {
 fn test_create_campaign_requires_farmer_auth() {
     let t = setup_no_mock_auths();
     // Provide NO authorizations — the call must fail.
-    let result = t.client.try_create_campaign(
-        &t.farmer,
-        &t.token_id,
-        &100_000i128,
-        &200_000u64,
-    );
+    let result = t
+        .client
+        .try_create_campaign(&t.farmer, &t.token_id, &100_000i128, &200_000u64);
     assert!(
         result.is_err(),
         "create_campaign must fail when farmer authorization is missing"
@@ -122,12 +106,9 @@ fn test_invest_requires_investor_auth() {
     // Create a campaign with admin mock (setup already dropped mock_all_auths,
     // so we re-enable it briefly for the prerequisite only).
     t.env.mock_all_auths();
-    let campaign_id = t.client.create_campaign(
-        &t.farmer,
-        &t.token_id,
-        &100_000i128,
-        &200_000u64,
-    );
+    let campaign_id = t
+        .client
+        .create_campaign(&t.farmer, &t.token_id, &100_000i128, &200_000u64);
     t.env.set_auths(&[]);
 
     // Invest without authorization — must fail.
@@ -182,15 +163,19 @@ fn test_create_order_wrong_campaign_auth_rejected() {
 
     // Set up a funded campaign so create_order can reach the auth check.
     t.env.mock_all_auths();
-    let campaign_id = t.client.create_campaign(
-        &t.farmer,
-        &t.token_id,
-        &10_000i128,
-        &200_000u64,
-    );
+    let campaign_id = t
+        .client
+        .create_campaign(&t.farmer, &t.token_id, &10_000i128, &200_000u64);
     t.client.invest(&t.investor, &campaign_id, &10_000i128);
     t.client.start_production(&t.farmer, &campaign_id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &campaign_id);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &campaign_id,
+        &soroban_sdk::String::from_str(&t.env, "Maize"),
+        &500,
+        &soroban_sdk::String::from_str(&t.env, "kg"),
+    );
     t.env.set_auths(&[]);
 
     // Try create_order with NO authorization — must fail.
@@ -213,18 +198,20 @@ fn test_cancel_order_requires_owning_buyer() {
 
     // Create a campaign and an order as buyer1.
     t.env.mock_all_auths();
-    let campaign_id = t.client.create_campaign(
-        &t.farmer,
-        &t.token_id,
-        &10_000i128,
-        &200_000u64,
-    );
+    let campaign_id = t
+        .client
+        .create_campaign(&t.farmer, &t.token_id, &10_000i128, &200_000u64);
     t.client.invest(&t.investor, &campaign_id, &10_000i128);
     t.client.start_production(&t.farmer, &campaign_id);
-    t.client.mark_harvest(&t.farmer, &t.attester, &campaign_id);
-    let order_id = t
-        .client
-        .create_order(&t.buyer, &campaign_id, &1_000i128);
+    t.client.mark_harvest(
+        &t.farmer,
+        &t.attester,
+        &campaign_id,
+        &soroban_sdk::String::from_str(&t.env, "Maize"),
+        &500,
+        &soroban_sdk::String::from_str(&t.env, "kg"),
+    );
+    let order_id = t.client.create_order(&t.buyer, &campaign_id, &1_000i128);
     t.env.set_auths(&[]);
 
     // A different address tries to cancel buyer's order — must fail.

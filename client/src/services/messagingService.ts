@@ -13,6 +13,13 @@ interface WebSocketPayload {
 
 type WebSocketListener<T = unknown> = (data: T) => void;
 
+export type MessagingConnectionState =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'failed';
+
 //  WebSocket Connection
 
 class MessagingWebSocket {
@@ -23,6 +30,40 @@ class MessagingWebSocket {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
   private maxReconnectAttempts = 5;
+  private connectionState: MessagingConnectionState = 'disconnected';
+  private hasConnected = false;
+  private onlineListenerAttached = false;
+  private readonly handleOnline = () => {
+    if (!this.token) return;
+    if (this.ws &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
+    this.retry();
+  };
+
+  getConnectionState(): MessagingConnectionState {
+    return this.connectionState;
+  }
+
+  private setConnectionState(state: MessagingConnectionState) {
+    if (this.connectionState === state) return;
+    this.connectionState = state;
+    this.emit('connection.state', state);
+  }
+
+  private attachOnlineListener() {
+    if (this.onlineListenerAttached) return;
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    window.addEventListener('online', this.handleOnline);
+    this.onlineListenerAttached = true;
+  }
+
+  private detachOnlineListener() {
+    if (!this.onlineListenerAttached) return;
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('online', this.handleOnline);
+    }
+    this.onlineListenerAttached = false;
+  }
 
   connect(token: string) {
     if (!token) {
@@ -32,9 +73,16 @@ class MessagingWebSocket {
     if (this.token === token && this.ws &&
       (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
 
+    const tokenChanged = this.token !== token;
     this.clearReconnectTimer();
+    if (tokenChanged) {
+      this.reconnectAttempts = 0;
+      this.hasConnected = false;
+    }
     this.token = token;
+    this.attachOnlineListener();
     const generation = ++this.generation;
+    this.setConnectionState(this.hasConnected || this.reconnectAttempts > 0 ? 'reconnecting' : 'connecting');
     this.ws?.close();
     const endpoint = new URL(API_BASE_URL, window.location.href);
     endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -49,8 +97,12 @@ class MessagingWebSocket {
         return;
       }
       ws.send(JSON.stringify({ type: 'auth', token }));
+      const isReconnect = this.hasConnected;
+      this.hasConnected = true;
       this.reconnectAttempts = 0;
+      this.setConnectionState('connected');
       this.emit('connected', {});
+      if (isReconnect) this.emit('reconnected', {});
     };
 
     ws.onmessage = (event) => {
@@ -78,9 +130,24 @@ class MessagingWebSocket {
     };
   }
 
+  /** Explicit user-triggered reconnect, also used when the browser comes back online. */
+  retry() {
+    if (!this.token) return;
+    if (this.ws &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
+    this.clearReconnectTimer();
+    this.reconnectAttempts = 0;
+    this.connect(this.token);
+  }
+
   private attemptReconnect() {
-    if (this.reconnectAttempts >= this.maxReconnectAttempts) return;
+    if (!this.token) return;
+    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
+      this.setConnectionState('failed');
+      return;
+    }
     this.reconnectAttempts++;
+    this.setConnectionState('reconnecting');
     const generation = this.generation;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -120,11 +187,15 @@ class MessagingWebSocket {
 
   disconnect() {
     this.clearReconnectTimer();
+    this.detachOnlineListener();
     this.token = null;
+    this.reconnectAttempts = 0;
+    this.hasConnected = false;
     this.generation++;
     const ws = this.ws;
     this.ws = null;
     ws?.close();
+    this.setConnectionState('disconnected');
   }
 }
 
@@ -142,6 +213,9 @@ export async function fetchConversations(): Promise<Conversation[]> {
     updatedAt: string;
     isArchived: boolean;
     lastMessage: ApiMessage | null;
+    // Unread messages for the authenticated participant only, derived on the
+    // server from that participant's own read state.
+    unreadCount?: number;
   }[]>(CONVERSATIONS_API);
   return conversations.map((conversation) => {
     const participants = [
@@ -157,10 +231,14 @@ export async function fetchConversations(): Promise<Conversation[]> {
       updatedAt: new Date(conversation.updatedAt),
       participants,
       lastMessage,
-      unreadCount: 0,
+      unreadCount: normalizeUnreadCount(conversation.unreadCount),
       isMuted: false,
     };
   });
+}
+
+function normalizeUnreadCount(value: unknown): number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : 0;
 }
 
 interface ApiMessage {

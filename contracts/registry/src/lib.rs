@@ -37,6 +37,8 @@ pub enum RegistryError {
 }
 
 const MAX_PROVENANCE_LINKS: u32 = 50;
+const MAX_CROP_LEN: u32 = 64;
+const MAX_UNIT_LEN: u32 = 32;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -81,6 +83,7 @@ pub struct BatchRecord {
     pub crop: String,
     pub harvest_date: u64,
     pub quantity: i128,
+    pub unit: String,
     pub linked_order_count: u32,
 }
 
@@ -146,6 +149,7 @@ fn bump_instance(env: &Env) {
 #[contract]
 pub struct RegistryContract;
 
+#[allow(clippy::too_many_arguments)]
 #[contractimpl]
 impl RegistryContract {
     pub fn initialize(
@@ -616,6 +620,7 @@ impl RegistryContract {
         disputed_buyer_share_bps: Option<u32>,
     ) -> Result<ReputationRecord, RegistryError> {
         let refs = read_contract_refs(&env)?;
+        require_not_paused(&env)?;
         source_contract.require_auth();
 
         if !is_authorized_contract(&source_contract, &refs) {
@@ -718,6 +723,7 @@ impl RegistryContract {
 
     // ── Provenance Registry (Harvest-to-Delivery) ───────────────────────────
 
+    #[allow(clippy::too_many_arguments)]
     pub fn mint_batch(
         env: Env,
         source_contract: Address,
@@ -726,22 +732,23 @@ impl RegistryContract {
         crop: String,
         harvest_date: u64,
         quantity: i128,
+        unit: String,
     ) -> Result<u64, RegistryError> {
         require_initialized(&env)?;
+        require_not_paused(&env)?;
         let refs = read_contract_refs(&env)?;
         source_contract.require_auth();
         if !is_authorized_contract(&source_contract, &refs) {
             return Err(RegistryError::UnauthorizedContract);
         }
 
-        // Issue #1524: reject invalid provenance inputs before touching storage.
-        // quantity must be positive; a zero or negative value does not represent
-        // harvested produce and must not be stored or emitted.
+        // Issue #1524 / #1636: reject invalid provenance inputs before touching
+        // storage. Quantity must be positive, and both crop and unit must be
+        // non-empty, non-blank strings within bounded lengths.
         if quantity <= 0 {
             return Err(RegistryError::InvalidBatchInput);
         }
-        // crop must not be an empty string.
-        if crop.len() == 0 {
+        if !is_valid_non_blank(&crop, MAX_CROP_LEN) || !is_valid_non_blank(&unit, MAX_UNIT_LEN) {
             return Err(RegistryError::InvalidBatchInput);
         }
 
@@ -768,6 +775,7 @@ impl RegistryContract {
             crop,
             harvest_date,
             quantity,
+            unit: unit.clone(),
             linked_order_count: 0,
         };
 
@@ -780,7 +788,7 @@ impl RegistryContract {
 
         env.events().publish(
             (symbol_short!("batch"), symbol_short!("minted")),
-            (batch_id, campaign_id, farmer, quantity),
+            (batch_id, campaign_id, farmer, quantity, unit),
         );
 
         Ok(batch_id)
@@ -793,6 +801,7 @@ impl RegistryContract {
         order_id: u64,
     ) -> Result<(), RegistryError> {
         require_initialized(&env)?;
+        require_not_paused(&env)?;
         let refs = read_contract_refs(&env)?;
         source_contract.require_auth();
         if !is_authorized_contract(&source_contract, &refs) {
@@ -826,10 +835,22 @@ impl RegistryContract {
         }
 
         persistent.set(&link_key, &true);
-        persistent.set(&DataKey::BatchOrderAt(batch_id, batch_order_count), &order_id);
-        persistent.set(&DataKey::BatchOrderCount(batch_id), &(batch_order_count + 1));
-        persistent.set(&DataKey::OrderBatchAt(order_id, order_batch_count), &batch_id);
-        persistent.set(&DataKey::OrderBatchCount(order_id), &(order_batch_count + 1));
+        persistent.set(
+            &DataKey::BatchOrderAt(batch_id, batch_order_count),
+            &order_id,
+        );
+        persistent.set(
+            &DataKey::BatchOrderCount(batch_id),
+            &(batch_order_count + 1),
+        );
+        persistent.set(
+            &DataKey::OrderBatchAt(order_id, order_batch_count),
+            &batch_id,
+        );
+        persistent.set(
+            &DataKey::OrderBatchCount(order_id),
+            &(order_batch_count + 1),
+        );
 
         batch.linked_order_count = batch_order_count + 1;
         persistent.set(&DataKey::Batch(batch_id), &batch);
@@ -949,12 +970,14 @@ fn require_governed_caller(env: &Env, caller: &Address) -> Result<(), RegistryEr
     Ok(())
 }
 
-/// Gates `register_farmer`/`register_campaign` only — deliberately *not*
-/// `record_order_outcome`, which the escrow contracts invoke via a plain
-/// (non-`try_`) cross-contract call as part of their own `confirm_receipt`/
-/// `resolve_dispute` core paths. Pausing that too would let a registry
-/// pause brick unrelated escrow functionality, which is a bigger blast
-/// radius than the pause is meant to have — see `docs/CONTRACT_UPGRADES.md`.
+/// Enforces the emergency pause policy across all business-state mutating
+/// entrypoints (`register_farmer`, `register_campaign`, `record_order_outcome`,
+/// `mint_batch`, and `link_batch_to_order`).
+///
+/// Administrative and recovery operations (`unpause`, `upgrade`, `migrate`,
+/// `set_guardian`, `set_governance_contract`, `bump_instance_ttl`) as well as
+/// all read-only queries remain intentionally exempt so incident response and
+/// state inspection can proceed while paused. See `docs/CONTRACT_UPGRADES.md`.
 fn require_not_paused(env: &Env) -> Result<(), RegistryError> {
     if env
         .storage()
@@ -1014,6 +1037,17 @@ fn validate_farmer_address(env: &Env, farmer: &Address) -> Result<(), RegistryEr
     }
 
     Ok(())
+}
+
+fn is_valid_non_blank(value: &String, max_len: u32) -> bool {
+    let len = value.len();
+    if len == 0 || len > max_len {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let slice = &mut buf[..len as usize];
+    value.copy_into_slice(slice);
+    slice.iter().any(|b| !b.is_ascii_whitespace())
 }
 
 fn is_authorized_contract(source_contract: &Address, refs: &ContractRefs) -> bool {

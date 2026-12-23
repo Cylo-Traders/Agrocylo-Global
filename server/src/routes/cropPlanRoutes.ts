@@ -5,6 +5,10 @@ import { ApiError } from '../http/errors.js';
 import { requireWallet, requireAnyRole, type WalletRequest } from '../middleware/walletAuth.js';
 import { NEXT_CURSOR_HEADER, parsePageParams } from '../http/pagination.js';
 
+// Aggregates are published only for groups with at least this many distinct farmers,
+// so a figure cannot be traced back to one or two of them (#1605).
+const MIN_AGGREGATE_FARMER_COUNT = 3;
+
 const router = Router();
 
 const MAX_REMINDER_DAYS = 365;
@@ -59,6 +63,71 @@ function assertBodyWalletMatchesSession(req: WalletRequest, bodyWallet: unknown)
   }
 }
 
+// Validate crop name: non-empty string, max 100 characters
+function validateCropName(value: unknown): string {
+  if (typeof value !== 'string') {
+    throw new ApiError(400, 'Validation Error', 'cropName must be a string');
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 100) {
+    throw new ApiError(
+      400,
+      'Validation Error',
+      'cropName must be between 1 and 100 characters'
+    );
+  }
+  return trimmed;
+}
+
+// Validate unit: non-empty string, max 50 characters
+function validateUnit(value: unknown): string {
+  if (typeof value !== 'string') {
+    throw new ApiError(400, 'Validation Error', 'unit must be a string');
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 50) {
+    throw new ApiError(
+      400,
+      'Validation Error',
+      'unit must be between 1 and 50 characters'
+    );
+  }
+  return trimmed;
+}
+
+// Validate region: non-empty string, max 100 characters
+function validateRegion(value: unknown): string {
+  if (typeof value !== 'string') {
+    throw new ApiError(400, 'Validation Error', 'region must be a string');
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 100) {
+    throw new ApiError(
+      400,
+      'Validation Error',
+      'region must be between 1 and 100 characters'
+    );
+  }
+  return trimmed;
+}
+
+// Validate linked campaign ID: must be a valid UUID
+function validateLinkedCampaignId(value: unknown): string {
+  if (typeof value !== 'string') {
+    throw new ApiError(400, 'Validation Error', 'linkedCampaignId must be a string');
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    throw new ApiError(400, 'Validation Error', 'linkedCampaignId must not be empty');
+  }
+  // Basic UUID v4 pattern validation (8-4-4-4-12 format)
+  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  if (!uuidPattern.test(trimmed)) {
+    throw new ApiError(400, 'Validation Error', 'linkedCampaignId must be a valid UUID');
+  }
+  return trimmed;
+}
+
 // Create a new CropPlan
 router.post(
   '/crop-plans',
@@ -85,7 +154,12 @@ router.post(
 
       const sessionWallet = req.walletAddress as string;
 
-      if (!cropName || !plantedDate || !expectedHarvestStart || !expectedHarvestEnd) {
+      const validatedCropName = validateCropName(cropName);
+      const validatedUnit = validateUnit(unit);
+      const validatedRegion = validateRegion(region);
+      const validatedLinkedCampaignId = validateLinkedCampaignId(linkedCampaignId);
+
+      if (!validatedCropName || !plantedDate || !expectedHarvestStart || !expectedHarvestEnd) {
         throw new ApiError(
           400,
           'Validation Error',
@@ -120,14 +194,14 @@ router.post(
       const cropPlan = await prisma.cropPlan.create({
         data: {
           farmerWallet: sessionWallet,
-          cropName,
+          cropName: validatedCropName,
           plantedDate: pDate,
           expectedHarvestStart: hStart,
           expectedHarvestEnd: hEnd,
           expectedVolume: volume,
-          unit,
-          region,
-          linkedCampaignId,
+          unit: validatedUnit,
+          region: validatedRegion,
+          linkedCampaignId: validatedLinkedCampaignId,
           reminderDaysBefore: reminderDays,
         },
       });
@@ -181,7 +255,8 @@ router.get(
 
       const cropPlans = rows.slice(0, limit);
       if (rows.length > limit) {
-        res.setHeader(NEXT_CURSOR_HEADER, cropPlans[cropPlans.length - 1].id);
+        const lastPlan = cropPlans[cropPlans.length - 1];
+        if (lastPlan) res.setHeader(NEXT_CURSOR_HEADER, lastPlan.id);
       }
 
       res.json(cropPlans);
@@ -210,6 +285,7 @@ router.get('/crop-plans/aggregate', async (req: Request, res: Response, next: Ne
     const cropPlans = await prisma.cropPlan.findMany({
       where,
       select: {
+        farmerWallet: true,
         cropName: true,
         expectedVolume: true,
         unit: true,
@@ -230,10 +306,12 @@ router.get('/crop-plans/aggregate', async (req: Request, res: Response, next: Ne
             unit: plan.unit || 'units',
             region: plan.region ?? null,
             planCount: 0,
+            farmers: new Set<string>(),
           };
         }
         acc[key].totalExpectedVolume += plan.expectedVolume || 0;
         acc[key].planCount += 1;
+        acc[key].farmers.add(String(plan.farmerWallet).toLowerCase());
         return acc;
       },
       {} as Record<
@@ -244,15 +322,16 @@ router.get('/crop-plans/aggregate', async (req: Request, res: Response, next: Ne
           unit: string;
           region: string | null;
           planCount: number;
+          farmers: Set<string>;
         }
       >
     );
 
     res.json({
       region: region || 'All Regions',
-      aggregates: Object.values(summary).filter(
-        (group) => group.planCount >= MIN_AGGREGATE_PLAN_COUNT
-      ),
+      aggregates: Object.values(summary)
+        .filter((group) => group.farmers.size >= MIN_AGGREGATE_FARMER_COUNT)
+        .map(({ farmers: _farmers, ...group }) => group),
     });
   } catch (err) {
     next(err);

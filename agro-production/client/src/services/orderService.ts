@@ -1,12 +1,31 @@
 import type { Order } from "@/types";
 import api from "../lib/apiClient";
 
+interface OrderPage {
+  items: Order[];
+  nextCursor: string | null;
+}
+
+/** Follow continuation cursors so callers still receive the full history. */
+async function fetchAllOrders(query: string): Promise<Order[]> {
+  const orders: Order[] = [];
+  let cursor: string | null = null;
+  do {
+    const page: OrderPage = await api.get<OrderPage>(
+      `/orders?${query}&limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
+    );
+    orders.push(...page.items);
+    cursor = page.nextCursor;
+  } while (cursor);
+  return orders;
+}
+
 export async function fetchOrdersByBuyer(buyerAddress: string): Promise<Order[]> {
-  return api.get<Order[]>(`/orders?buyerAddress=${encodeURIComponent(buyerAddress)}`);
+  return fetchAllOrders(`buyerAddress=${encodeURIComponent(buyerAddress)}`);
 }
 
 export async function fetchOrdersByFarmer(farmerAddress: string): Promise<Order[]> {
-  return api.get<Order[]>(`/orders?farmerAddress=${encodeURIComponent(farmerAddress)}`);
+  return fetchAllOrders(`farmerAddress=${encodeURIComponent(farmerAddress)}`);
 }
 
 /**

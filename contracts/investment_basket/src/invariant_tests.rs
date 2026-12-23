@@ -33,7 +33,7 @@ use proptest::test_runner::{Config as ProptestConfig, TestRunner};
 use soroban_sdk::{
     testutils::{Address as _, Ledger, LedgerInfo},
     token::{Client as TokenClient, StellarAssetClient},
-    Address, Env, Vec,
+    Address, Env, String, Vec,
 };
 use std::vec::Vec as StdVec;
 
@@ -124,6 +124,17 @@ fn token_balance(h: &BasketHarness<'_>, who: &Address) -> i128 {
     TokenClient::new(&h.env, &h.token_id).balance(who)
 }
 
+fn mark_harvest(h: &BasketHarness<'_>, campaign_id: u64) {
+    h.escrow.mark_harvest(
+        &h.farmer,
+        &h.attester,
+        &campaign_id,
+        &String::from_str(&h.env, "Maize"),
+        &100,
+        &String::from_str(&h.env, "kg"),
+    );
+}
+
 fn future_deadline(h: &BasketHarness<'_>) -> u64 {
     h.env.ledger().timestamp() + 30 * 24 * 3600
 }
@@ -170,7 +181,7 @@ fn create_funded_and_settled_basket(
 
     // Run the campaign through to Settled so claim_basket_returns can sweep
     h.escrow.start_production(&h.farmer, &campaign_id);
-    h.escrow.mark_harvest(&h.farmer, &h.attester, &campaign_id);
+    mark_harvest(h, campaign_id);
     h.escrow.settle(&h.farmer, &campaign_id);
 
     (basket_id, campaign_id)
@@ -384,7 +395,7 @@ fn test_invariant_multi_depositor_total_payout_bounded() {
 
     // Run campaign through to Settled
     h.escrow.start_production(&h.farmer, &campaign_id);
-    h.escrow.mark_harvest(&h.farmer, &h.attester, &campaign_id);
+    mark_harvest(&h, campaign_id);
     h.escrow.settle(&h.farmer, &campaign_id);
 
     let mut total_paid = 0i128;
@@ -438,7 +449,7 @@ fn test_invariant_multi_depositor_proptest() {
 
                 // Settle the campaign
                 h.escrow.start_production(&h.farmer, &campaign_id);
-                h.escrow.mark_harvest(&h.farmer, &h.attester, &campaign_id);
+                mark_harvest(&h, campaign_id);
                 h.escrow.settle(&h.farmer, &campaign_id);
 
                 let mut total_paid = 0i128;
@@ -501,7 +512,7 @@ fn test_invariant_per_depositor_fair_share_not_exceeded() {
     h.basket.fund_basket(&h.admin, &basket_id);
 
     h.escrow.start_production(&h.farmer, &campaign_id);
-    h.escrow.mark_harvest(&h.farmer, &h.attester, &campaign_id);
+    mark_harvest(&h, campaign_id);
     h.escrow.settle(&h.farmer, &campaign_id);
 
     let payout0 = h.basket.claim_basket_returns(&h.depositors[0], &basket_id);
@@ -594,8 +605,7 @@ fn test_invariant_uninvestable_constituent_principal_returned() {
 
     // Now settle campaign_live so the remaining 5_000 is collectible
     h.escrow.start_production(&h.farmer, &campaign_live);
-    h.escrow
-        .mark_harvest(&h.farmer, &h.attester, &campaign_live);
+    mark_harvest(&h, campaign_live);
     h.escrow.settle(&h.farmer, &campaign_live);
 
     // Second claim: sweeps the live campaign
@@ -710,7 +720,7 @@ fn test_regression_staggered_claim_no_forfeiture() {
 
     // Settle only c1 first
     h.escrow.start_production(&h.farmer, &c1);
-    h.escrow.mark_harvest(&h.farmer, &h.attester, &c1);
+    mark_harvest(&h, c1);
     h.escrow.settle(&h.farmer, &c1);
 
     // Claim after c1 settles (c2 not yet settled)
@@ -719,7 +729,7 @@ fn test_regression_staggered_claim_no_forfeiture() {
 
     // Now settle c2
     h.escrow.start_production(&h.farmer, &c2);
-    h.escrow.mark_harvest(&h.farmer, &h.attester, &c2);
+    mark_harvest(&h, c2);
     h.escrow.settle(&h.farmer, &c2);
 
     // Second claim should yield additional (not NothingToClaim)

@@ -34,6 +34,7 @@ import adminRoutes, { adminErrorHandler } from './routes/adminRoutes.js';
 import adminReconciliationRoutes from './routes/adminReconciliationRoutes.js';
 import disputeRoutes, { disputeUploadErrorHandler } from './routes/disputeRoutes.js';
 import cropPlanRoutes from './routes/cropPlanRoutes.js';
+import forecastRoutes from './routes/forecastRoutes.js';
 import equipmentRoutes from './routes/equipmentRoutes.js';
 import groupOrderRoutes, { groupOrderErrorHandler } from './routes/groupOrderRoutes.js';
 import referralRoutes, { referralErrorHandler } from './routes/referralRoutes.js';
@@ -61,32 +62,6 @@ if (
     ).Handlers.requestHandler()
   );
 }
-// app.ts
-app.get('/health', async (_req, res) => {
-  const checks: Record<string, { ok: boolean; required: boolean; error?: string }> = {};
-
-  const run = async (name: string, required: boolean, probe: () => Promise<unknown>) => {
-    try {
-      await probe();
-      checks[name] = { ok: true, required };
-    } catch (err) {
-      checks[name] = { ok: false, required, error: err instanceof Error ? err.message : 'probe failed' };
-    }
-  };
-
-  await Promise.all([
-    run('postgres', true, () => pingPostgres()),       // reuse your existing probe
-    run('supabase', config.supabaseRequired, () => pingSupabase()), // reuse your existing probe
-  ]);
-
-  const fatal = Object.values(checks).some((c) => c.required && !c.ok);
-  const degraded = Object.values(checks).some((c) => !c.ok);
-
-  res.status(fatal ? 503 : 200).json({
-    status: fatal ? 'unhealthy' : degraded ? 'degraded' : 'ok',
-    checks,
-  });
-});
 
 // Trust proxy to correctly extract client IP from X-Forwarded-For
 app.set('trust proxy', 1);
@@ -141,6 +116,7 @@ app.use(marketRoutes);
 app.use(analyticsRoutes);
 app.use(jobRoutes);
 app.use(cropPlanRoutes);
+app.use(forecastRoutes);
 app.use(equipmentRoutes);
 app.use('/admin', adminRoutes);
 app.use('/admin/reconciliation', adminReconciliationRoutes);

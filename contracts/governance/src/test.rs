@@ -8,7 +8,8 @@ use soroban_sdk::{
 use production_escrow_v2::{ProductionEscrowContract, ProductionEscrowContractClient};
 
 use crate::{
-    GovernanceContract, GovernanceContractClient, GovernanceError, ProposalKind, ProposalStatus,
+    DataKey, GovernanceContract, GovernanceContractClient, GovernanceError, ProposalKind,
+    ProposalStatus,
 };
 
 const VOTING_PERIOD: u64 = 7 * 24 * 60 * 60; // 7 days
@@ -64,6 +65,8 @@ fn setup() -> TestEnv<'static> {
     // for the parameters it governs, so set_fee_config's admin_caller check
     // passes when governance invokes it on the escrow's behalf.
     escrow.initialize(&gov_id, &tokens, &fee_collector, &300);
+    // Cross-contract proposals are only accepted for approved targets (#1566).
+    gov.set_approved_targets(&admin, &vec![&env, escrow_id.clone()]);
 
     let gov: GovernanceContractClient<'static> = unsafe { std::mem::transmute(gov) };
     let escrow: ProductionEscrowContractClient<'static> = unsafe { std::mem::transmute(escrow) };
@@ -756,4 +759,255 @@ fn test_reassignment_cannot_inflate_active_proposal_tally() {
     assert_eq!(p.votes_for, 100);
     assert_eq!(gov.get_voter_weight(&a), 100);
     assert_eq!(gov.get_voter_weight(&b), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1629: ActiveVotingCount follows the proposal lifecycle
+// ---------------------------------------------------------------------------
+
+fn active_voting_count(t: &TestEnv<'_>) -> u64 {
+    t.env.as_contract(&t.gov.address, || {
+        t.env
+            .storage()
+            .instance()
+            .get::<_, u64>(&DataKey::ActiveVotingCount)
+            .unwrap_or(0)
+    })
+}
+
+#[test]
+fn test_active_voting_count_follows_proposal_lifecycle() {
+    let t = setup();
+    let gov_id = t.gov.address.clone();
+    let args = set_fee_config_args(&t.env, &gov_id, &Address::generate(&t.env), 500);
+    let name = Symbol::new(&t.env, "set_fee_config");
+    assert_eq!(active_voting_count(&t), 0);
+
+    // Each new proposal increments the counter.
+    let passing = t.gov.propose(&t.voter1, &t.escrow.address, &name, &args);
+    assert_eq!(active_voting_count(&t), 1);
+    let failing = t.gov.propose(&t.voter1, &t.escrow.address, &name, &args);
+    assert_eq!(active_voting_count(&t), 2);
+
+    t.gov.vote(&t.voter1, &passing, &true);
+    t.gov.vote(&t.voter2, &passing, &true);
+    advance_time(&t.env, VOTING_PERIOD + 1);
+
+    // Queuing a proposal that met quorum decrements the counter.
+    t.gov.queue(&t.voter1, &passing);
+    assert_eq!(t.gov.get_proposal(&passing).status, ProposalStatus::Queued);
+    assert_eq!(active_voting_count(&t), 1);
+
+    // Rejecting a proposal without votes decrements it too.
+    t.gov.queue(&t.voter1, &failing);
+    assert_eq!(
+        t.gov.get_proposal(&failing).status,
+        ProposalStatus::Rejected
+    );
+    assert_eq!(active_voting_count(&t), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1628: list_proposals returns at most `limit` proposals per page
+// ---------------------------------------------------------------------------
+
+fn propose_many(t: &TestEnv<'_>, n: u64) {
+    let gov_id = t.gov.address.clone();
+    let args = set_fee_config_args(&t.env, &gov_id, &Address::generate(&t.env), 500);
+    let name = Symbol::new(&t.env, "set_fee_config");
+    for _ in 0..n {
+        t.gov.propose(&t.voter1, &t.escrow.address, &name, &args);
+    }
+}
+
+#[test]
+fn test_list_proposals_limit_one_returns_single_proposal() {
+    let t = setup();
+    propose_many(&t, 3);
+    let page = t.gov.list_proposals(&1, &1);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page.get(0).unwrap().id, 1);
+    let page = t.gov.list_proposals(&2, &1);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page.get(0).unwrap().id, 2);
+}
+
+#[test]
+fn test_list_proposals_limit_fifty_is_bounded() {
+    let t = setup();
+    propose_many(&t, 51);
+    let first = t.gov.list_proposals(&1, &50);
+    assert_eq!(first.len(), 50);
+    assert_eq!(first.get(0).unwrap().id, 1);
+    assert_eq!(first.get(49).unwrap().id, 50);
+    // The final page holds only the remaining proposal.
+    let last = t.gov.list_proposals(&51, &50);
+    assert_eq!(last.len(), 1);
+    assert_eq!(last.get(0).unwrap().id, 51);
+}
+
+#[test]
+fn test_list_proposals_partial_final_page() {
+    let t = setup();
+    propose_many(&t, 5);
+    let page = t.gov.list_proposals(&4, &3);
+    assert_eq!(page.len(), 2);
+    assert_eq!(page.get(0).unwrap().id, 4);
+    assert_eq!(page.get(1).unwrap().id, 5);
+}
+
+#[test]
+fn test_list_proposals_start_beyond_count_is_empty() {
+    let t = setup();
+    propose_many(&t, 2);
+    assert_eq!(t.gov.list_proposals(&3, &10).len(), 0);
+    assert_eq!(t.gov.list_proposals(&1_000, &10).len(), 0);
+}
+
+#[test]
+fn test_list_proposals_rejects_start_zero_and_bad_limits() {
+    let t = setup();
+    propose_many(&t, 1);
+    for (start, limit) in [(0u64, 10u64), (1, 0), (1, 51)] {
+        let err = t
+            .gov
+            .try_list_proposals(&start, &limit)
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(err, GovernanceError::InvalidConfig);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1630: an expired, unqueued proposal must not lock voter weights
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_expired_unqueued_proposal_releases_weight_lock_then_queues_once() {
+    let t = setup();
+    let gov_id = t.gov.address.clone();
+    let args = set_fee_config_args(&t.env, &gov_id, &Address::generate(&t.env), 500);
+    let name = Symbol::new(&t.env, "set_fee_config");
+    let pid = t.gov.propose(&t.voter1, &t.escrow.address, &name, &args);
+    t.gov.vote(&t.voter1, &pid, &true);
+    t.gov.vote(&t.voter2, &pid, &true);
+
+    // Still locked while voting is open.
+    let err = t
+        .gov
+        .try_set_voter_weight(&t.admin, &t.voter3, &20)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, GovernanceError::VoterWeightLocked);
+
+    // Voting closes and nobody queues the proposal: weights unlock anyway.
+    advance_time(&t.env, VOTING_PERIOD + 1);
+    assert_eq!(active_voting_count(&t), 1);
+    t.gov.set_voter_weight(&t.admin, &t.voter3, &20);
+    assert_eq!(t.gov.get_voter_weight(&t.voter3), 20);
+
+    // The weight change does not alter the recorded tally, and the late
+    // queue attempt still succeeds exactly once.
+    assert_eq!(t.gov.get_proposal(&pid).votes_for, 110);
+    t.gov.queue(&t.voter1, &pid);
+    assert_eq!(t.gov.get_proposal(&pid).status, ProposalStatus::Queued);
+    assert_eq!(active_voting_count(&t), 0);
+    let err = t.gov.try_queue(&t.voter1, &pid).unwrap_err().unwrap();
+    assert_eq!(err, GovernanceError::AlreadyQueued);
+    assert_eq!(active_voting_count(&t), 0);
+}
+
+#[test]
+fn test_expired_unqueued_proposal_without_quorum_is_rejected_once() {
+    let t = setup();
+    let gov_id = t.gov.address.clone();
+    let args = set_fee_config_args(&t.env, &gov_id, &Address::generate(&t.env), 500);
+    let name = Symbol::new(&t.env, "set_fee_config");
+    let pid = t.gov.propose(&t.voter1, &t.escrow.address, &name, &args);
+    t.gov.vote(&t.voter3, &pid, &true); // weight 10, below quorum
+
+    advance_time(&t.env, VOTING_PERIOD + 1);
+    t.gov.set_voter_weight(&t.admin, &t.voter3, &0);
+
+    t.gov.queue(&t.voter1, &pid);
+    assert_eq!(t.gov.get_proposal(&pid).status, ProposalStatus::Rejected);
+    assert_eq!(active_voting_count(&t), 0);
+    let err = t.gov.try_queue(&t.voter1, &pid).unwrap_err().unwrap();
+    assert_eq!(err, GovernanceError::AlreadyQueued);
+    assert_eq!(active_voting_count(&t), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1631: approved targets are bounded and duplicate-free
+// ---------------------------------------------------------------------------
+
+fn try_propose_to_escrow(t: &TestEnv<'_>) -> bool {
+    let gov_id = t.gov.address.clone();
+    let args = set_fee_config_args(&t.env, &gov_id, &Address::generate(&t.env), 500);
+    t.gov
+        .try_propose(
+            &t.voter1,
+            &t.escrow.address,
+            &Symbol::new(&t.env, "set_fee_config"),
+            &args,
+        )
+        .is_ok()
+}
+
+#[test]
+fn test_approved_targets_valid_target_can_be_proposed() {
+    let t = setup();
+    assert!(try_propose_to_escrow(&t));
+}
+
+#[test]
+fn test_approved_targets_empty_set_rejects_cross_contract_proposals() {
+    let t = setup();
+    let empty: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(&t.env);
+    t.gov.set_approved_targets(&t.admin, &empty);
+    assert!(!try_propose_to_escrow(&t));
+}
+
+#[test]
+fn test_approved_targets_accepts_exactly_the_maximum() {
+    let t = setup();
+    let mut targets: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(&t.env);
+    for _ in 0..(crate::MAX_APPROVED_TARGETS - 1) {
+        targets.push_back(Address::generate(&t.env));
+    }
+    targets.push_back(t.escrow.address.clone());
+    assert_eq!(targets.len(), crate::MAX_APPROVED_TARGETS);
+    t.gov.set_approved_targets(&t.admin, &targets);
+    assert!(try_propose_to_escrow(&t));
+}
+
+#[test]
+fn test_approved_targets_over_limit_is_rejected_and_keeps_old_set() {
+    let t = setup();
+    let mut targets: soroban_sdk::Vec<Address> = soroban_sdk::Vec::new(&t.env);
+    for _ in 0..=crate::MAX_APPROVED_TARGETS {
+        targets.push_back(Address::generate(&t.env));
+    }
+    let err = t
+        .gov
+        .try_set_approved_targets(&t.admin, &targets)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, GovernanceError::InvalidConfig);
+    // The previously stored set (containing the escrow) is untouched.
+    assert!(try_propose_to_escrow(&t));
+}
+
+#[test]
+fn test_approved_targets_duplicate_is_rejected() {
+    let t = setup();
+    let dup = Address::generate(&t.env);
+    let targets = vec![&t.env, dup.clone(), t.escrow.address.clone(), dup];
+    let err = t
+        .gov
+        .try_set_approved_targets(&t.admin, &targets)
+        .unwrap_err()
+        .unwrap();
+    assert_eq!(err, GovernanceError::InvalidConfig);
+    assert!(try_propose_to_escrow(&t));
 }

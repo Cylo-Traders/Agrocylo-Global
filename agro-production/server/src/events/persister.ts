@@ -852,6 +852,8 @@ async function handleDisputeResolved(event: DisputeResolvedEvent) {
   // Issue #1066: broadcast deferred until after the transaction commits.
   type PostCommitPayload = {
     disputeId: string;
+    initiatorAddress: string;
+    respondentAddress: string;
     status: string;
     resolutionOutcome: string;
     txHash: string | undefined;
@@ -918,7 +920,7 @@ async function handleDisputeResolved(event: DisputeResolvedEvent) {
   });
 
   if (post) {
-    const dispute = post as PostCommitPayload & { initiatorAddress?: string; respondentAddress?: string };
+    const dispute = post;
     broadcastToMany(
       [dispute.initiatorAddress, dispute.respondentAddress].filter(
         (v): v is string => Boolean(v),
@@ -939,6 +941,8 @@ async function handleDisputeDismissed(event: DisputeDismissedEvent) {
   // Issue #1066: broadcast deferred until after the transaction commits.
   type PostCommitPayload = {
     disputeId: string;
+    initiatorAddress: string;
+    respondentAddress: string;
     status: string;
     txHash: string | undefined;
   };
@@ -999,7 +1003,7 @@ async function handleDisputeDismissed(event: DisputeDismissedEvent) {
   });
 
   if (post) {
-    const dispute = post as PostCommitPayload & { initiatorAddress?: string; respondentAddress?: string };
+    const dispute = post;
     broadcastToMany(
       [dispute.initiatorAddress, dispute.respondentAddress].filter(
         (v): v is string => Boolean(v),

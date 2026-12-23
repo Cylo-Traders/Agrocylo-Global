@@ -97,4 +97,27 @@ describe('equipmentDepositSettlementService', () => {
     expect(res).toEqual({ status: 'CONFIRMED', txHash: VALID_HASH });
     expect(mockGetTransaction).toHaveBeenCalledWith(VALID_HASH);
   });
+
+  describe('toDepositStroops precision', () => {
+    it('accepts amount with exactly 7 fractional digits (maximal precision)', () => {
+      expect(toDepositStroops('1.1234567')).toBe(11_234_567n);
+    });
+
+    it('rejects amount with more than 7 fractional digits', () => {
+      expect(() => toDepositStroops('1.00000001')).toThrow(
+        'Deposit amount exceeds maximum precision of 7 decimal places',
+      );
+      expect(() => toDepositStroops('1.12345678')).toThrow(
+        'Deposit amount exceeds maximum precision of 7 decimal places',
+      );
+    });
+
+    it('accepts whole number amount with no fractional part', () => {
+      expect(toDepositStroops('100')).toBe(1_000_000_000n);
+    });
+
+    it('accepts amount with fewer than 7 fractional digits', () => {
+      expect(toDepositStroops('12.5')).toBe(125_000_000n);
+    });
+  });
 });

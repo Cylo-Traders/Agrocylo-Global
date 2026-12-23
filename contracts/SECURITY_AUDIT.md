@@ -26,6 +26,7 @@
 14. [Issue #652 Follow-up: Legacy/Production Escrow Drift Re-audit](#14-issue-652-follow-up-legacyproduction-escrow-drift-re-audit)
 15. [Scope correction and staleness notice](#15-scope-correction--staleness-notice-2026-08-27)
 16. [Issues #840, #841, #842: Weather Insurance Hardening & Solvency Audit](#16-issues-840-841-842-weather-insurance-hardening--solvency-audit)
+17. [Issues #1637–#1640: Provenance retry and full-precision arithmetic](#17-issues-16371640-provenance-retry-and-full-precision-arithmetic)
 
 ---
 
@@ -578,3 +579,22 @@ The original audit (§1) claimed: "Transfers tokens to farmer BEFORE writing upd
 - **Upgrade & Migration:** `upgrade` (WASM hash update), `migrate` (schema versioning), `SchemaVersion` tracking.
 - **Instance Storage TTL:** `bump_instance()` called on all state-changing entry points; permissionless `bump_instance_ttl()` keeper endpoint added.
 
+---
+
+## 17. Issues #1637–#1640: Provenance retry and full-precision arithmetic
+
+> **Date:** 2026-12-22
+> **Target:** `contracts/production_escrow`, `contracts/investment_basket`
+> **Type:** Contributor self-review of the change, not an independent audit
+
+| Finding | Disposition |
+|---|---|
+| #1640: `pool * contribution` overflowed for large campaigns, so `refund` failed while `refundable_amount` quoted 0 | **Fixed.** `mul_div` falls back to 256-bit math. Also applied to `claim_returns`, tranches, fees, partial dispute payouts and split-order refunds. Supersedes §4 Finding #3 |
+| #1638: a basket could accept a deposit it could not later fund or pay out | **Fixed.** Same `mul_div`. No deposit cap is needed: every result is bounded by an amount already held as `i128` |
+| #1639: tokens were stranded when an escrow paid out but reported 0 | **Fixed.** Only the balance delta counts. A negative delta reverts with `InvalidBalanceChange` |
+| #1637: failed registry writes left no trace and could not be retried | **Fixed.** Failures persist a `ProvenanceSyncRecord`; `sync_campaign_provenance` / `sync_order_provenance` retry them |
+| `sync_*_provenance` are permissionless | **Accepted risk.** They replay facts already attested on-chain, move no funds, make at most one registry call and are pause-gated. Attempts are not capped, since a cap would let anyone block a legitimate retry |
+| An escrow that always drains the basket makes claims revert | **Accepted risk.** Reverting protects the funds of other baskets held by the same contract; the escrow address is set by the admin |
+| A batch holds at most 50 order links, so later orders cannot be linked | **Accepted risk.** Now reported as `Failed(17)` instead of being silent. Raising the limit is a registry change |
+
+**§14.6 cross-check:** `contracts/escrow` still uses `checked_mul(..) / 10_000` for fees and dispute shares, and `checked_mul(share) / total` for split refunds. It was not changed here; those paths return an error rather than a wrong amount.

@@ -1,5 +1,4 @@
 import request from 'supertest';
-import jwt from 'jsonwebtoken';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import app from '../app.js';
 import { prisma } from '../config/database.js';
@@ -36,6 +35,7 @@ vi.mock('../middleware/walletAuth.js', () => ({
     next();
   },
   requireAnyRole: () => (_req: any, _res: any, next: any) => next(),
+  requireRole: () => (_req: any, _res: any, next: any) => next(),
 }));
 
 describe('CropPlan routes (Issue #658)', () => {
@@ -94,6 +94,7 @@ describe('CropPlan routes (Issue #658)', () => {
     vi.mocked(prisma.cropPlan.findMany).mockResolvedValue([
       {
         cropName: 'Maize',
+        farmerWallet: 'G1',
         expectedVolume: 1000,
         unit: 'kg',
         region: 'North',
@@ -102,12 +103,14 @@ describe('CropPlan routes (Issue #658)', () => {
       },
       {
         cropName: 'Maize',
+        farmerWallet: 'G2',
         expectedVolume: 500,
         unit: 'kg',
         region: 'North',
         expectedHarvestStart: new Date('2026-08-15'),
         expectedHarvestEnd: new Date('2026-08-31'),
       },
+      { farmerWallet: 'G3', cropName: 'Maize', expectedVolume: 100, unit: 'kg', region: 'North' },
     ] as any);
 
     const res = await request(app).get('/crop-plans/aggregate?region=North&month=8&year=2026');
@@ -115,8 +118,8 @@ describe('CropPlan routes (Issue #658)', () => {
     expect(res.status).toBe(200);
     expect(res.body.region).toBe('North');
     expect(res.body.aggregates).toHaveLength(1);
-    expect(res.body.aggregates[0].totalExpectedVolume).toBe(1500);
-    expect(res.body.aggregates[0].planCount).toBe(2);
+    expect(res.body.aggregates[0].totalExpectedVolume).toBe(1600);
+    expect(res.body.aggregates[0].planCount).toBe(3);
   });
 
   it('POST /crop-plans/:id/reminder triggers harvest reminder when N days before harvest', async () => {
@@ -135,7 +138,7 @@ describe('CropPlan routes (Issue #658)', () => {
 
     const res = await request(app)
       .post('/crop-plans/cp-123/reminder')
-      .set('Authorization', sessionAs(OWNER));
+      .set('x-test-wallet', 'G1234567890');
 
     expect(res.status).toBe(200);
     expect(res.body.reminderTriggered).toBe(true);
@@ -170,7 +173,7 @@ describe('CropPlan routes (Issue #658)', () => {
     it('keeps the default reminder interval when the field is omitted', async () => {
       vi.mocked(prisma.cropPlan.create).mockResolvedValue({ id: 'cp-9' } as any);
       expect((await post({ expectedVolume: '12.5' })).status).toBe(201);
-      const data = vi.mocked(prisma.cropPlan.create).mock.calls[0][0].data as any;
+      const data = vi.mocked(prisma.cropPlan.create).mock.calls[0]![0]!.data as any;
       expect(data.reminderDaysBefore).toBe(7);
       expect(data.expectedVolume).toBe(12.5);
     });
@@ -185,21 +188,57 @@ describe('CropPlan routes (Issue #658)', () => {
     it('filters December correctly at the year boundary', async () => {
       vi.mocked(prisma.cropPlan.findMany).mockResolvedValue([] as any);
       expect((await request(app).get('/crop-plans/aggregate?month=12&year=2026')).status).toBe(200);
-      const where = vi.mocked(prisma.cropPlan.findMany).mock.calls[0][0].where as any;
+      const where = vi.mocked(prisma.cropPlan.findMany).mock.calls[0]![0]!.where as any;
       expect(where.expectedHarvestStart.gte).toEqual(new Date(2026, 11, 1));
       expect(where.expectedHarvestStart.lte.getDate()).toBe(31);
     });
   });
 
   it('keeps two regions with the same crop and unit separate (#1552)', async () => {
+    const plan = (farmerWallet: string, region: string, expectedVolume: number) => ({
+      farmerWallet, cropName: 'Maize', expectedVolume, unit: 'kg', region,
+    });
     vi.mocked(prisma.cropPlan.findMany).mockResolvedValue([
-      { cropName: 'Maize', expectedVolume: 100, unit: 'kg', region: 'North', expectedHarvestStart: new Date(), expectedHarvestEnd: new Date() },
-      { cropName: 'Maize', expectedVolume: 200, unit: 'kg', region: 'South', expectedHarvestStart: new Date(), expectedHarvestEnd: new Date() },
+      plan('G1', 'North', 40), plan('G2', 'North', 30), plan('G3', 'North', 30),
+      plan('G4', 'South', 100), plan('G5', 'South', 50), plan('G6', 'South', 50),
     ] as any);
     const res = await request(app).get('/crop-plans/aggregate');
     expect(res.status).toBe(200);
     expect(res.body.aggregates).toHaveLength(2);
     const byRegion = Object.fromEntries(res.body.aggregates.map((a: any) => [a.region, a.totalExpectedVolume]));
     expect(byRegion).toEqual({ North: 100, South: 200 });
+  });
+});
+
+describe('input validation string fields (#1615)', () => {
+    const base = {
+      farmerWallet: 'G1234567890', cropName: 'Cassava', plantedDate: '2026-01-01',
+      expectedHarvestStart: '2026-06-01', expectedHarvestEnd: '2026-06-30'
+    };
+    const post = (body) =>
+      request(app).post(/crop-plans).set('x-test-wallet', G1234567890).send({ ...base, ...body });
+
+    it(rejects
+
+describe('aggregate privacy threshold (#1605)', () => {
+  const plan = (farmerWallet: string) => ({
+    farmerWallet, cropName: 'Cassava', expectedVolume: 10, unit: 'kg', region: 'East',
+  });
+
+  it.each([
+    ['one farmer with many plans', ['G1', 'G1', 'G1', 'g1']],
+    ['two farmers', ['G1', 'G1', 'G2']],
+  ])('withholds a group made of %s', async (_label, wallets) => {
+    vi.mocked(prisma.cropPlan.findMany).mockResolvedValue(wallets.map(plan) as any);
+    const res = await request(app).get('/crop-plans/aggregate');
+    expect(res.body.aggregates).toEqual([]);
+  });
+
+  it('publishes a group of three farmers without their wallets', async () => {
+    vi.mocked(prisma.cropPlan.findMany).mockResolvedValue(['G1', 'G2', 'G3', 'G3'].map(plan) as any);
+    const res = await request(app).get('/crop-plans/aggregate');
+    expect(res.body.aggregates).toEqual([
+      { cropName: 'Cassava', totalExpectedVolume: 40, unit: 'kg', region: 'East', planCount: 4 },
+    ]);
   });
 });

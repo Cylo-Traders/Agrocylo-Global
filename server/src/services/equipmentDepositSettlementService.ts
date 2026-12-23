@@ -59,6 +59,11 @@ export function toDepositStroops(amount: string): bigint {
     throw new Error(`Invalid deposit amount: ${amount}`);
   }
   const [whole, frac = ''] = trimmed.split('.');
+  if (frac.length > 7) {
+    throw new Error(
+      `Deposit amount exceeds maximum precision of 7 decimal places: ${amount}`,
+    );
+  }
   const paddedFrac = frac.padEnd(7, '0').slice(0, 7);
   return BigInt(whole ?? '0') * STROOPS_PER_UNIT + BigInt(paddedFrac);
 }

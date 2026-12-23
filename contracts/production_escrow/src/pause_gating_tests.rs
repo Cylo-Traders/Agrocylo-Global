@@ -90,6 +90,17 @@ const PAUSE_GATING_MATRIX: &[(&str, bool, &str)] = &[
         true,
         "Both resolution branches move funds",
     ),
+    // Issue #1637: registry reconciliation writes contract state.
+    (
+        "sync_campaign_provenance",
+        true,
+        "Harvest batch retry blocked, for parity with mark_harvest",
+    ),
+    (
+        "sync_order_provenance",
+        true,
+        "Order link retry blocked, for parity with confirm_order",
+    ),
     // production_escrow: NOT pause-gated (governance, reads, setters)
     // Issue #1246 safety exits that deliberately remain available while
     // paused so users can still reclaim funds/clean up state:
@@ -143,6 +154,8 @@ const PAUSE_GATING_MATRIX: &[(&str, bool, &str)] = &[
     ("get_campaign", false, "Read-only view"),
     ("get_split_order", false, "Read-only view"),
     ("refundable_amount", false, "Read-only calculation"),
+    ("get_campaign_provenance_pending", false, "Read-only view"),
+    ("get_order_provenance_pending", false, "Read-only view"),
     (
         "transfer_investment",
         false,
@@ -355,12 +368,13 @@ fn test_pause_gating_matrix_documentation() {
     println!("\n=== Production Contracts Pause-Gating Matrix ===\n");
 
     println!("production_escrow:");
-    println!("  Pause-gated (19): create_campaign, invest, start_production, mark_harvest,");
+    println!("  Pause-gated (21): create_campaign, invest, start_production, mark_harvest,");
     println!("                    create_order, confirm_order, settle, claim_returns, refund,");
     println!("                    open_dispute, resolve_dispute, batch_refund_investors,");
     println!("                    batch_refund_orders, advance_milestone, create_split_order,");
     println!("                    fund_split_order, confirm_split_receipt, open_split_dispute,");
-    println!("                    resolve_split_dispute");
+    println!("                    resolve_split_dispute, sync_campaign_provenance,");
+    println!("                    sync_order_provenance");
     println!("  Safety exits kept enabled while paused (no value-moving progress):");
     println!("                    cancel_order (buyer cooling-off refund), finalize_failed");
     println!("                    (post-deadline state cleanup), mark_campaign_failed");

@@ -97,6 +97,10 @@ fn make_gov_harness(voter_weights: &[u64], quorum: u64) -> GovHarness<'static> {
     tokens.push_back(token_id.clone());
     // governance contract is the "admin" of the escrow for governed params
     escrow.initialize(&gov_id, &tokens, &fee_collector, &300);
+    // Cross-contract proposals are only accepted for approved targets (#1566).
+    let mut approved = soroban_sdk::Vec::new(&env);
+    approved.push_back(escrow_id.clone());
+    gov.set_approved_targets(&admin, &approved);
 
     let gov: GovernanceContractClient<'static> = unsafe { std::mem::transmute(gov) };
     let escrow: ProductionEscrowContractClient<'static> = unsafe { std::mem::transmute(escrow) };
@@ -543,6 +547,9 @@ fn test_invariant_timelock_proptest() {
                 let mut tokens = soroban_sdk::Vec::new(&env);
                 tokens.push_back(token_id);
                 escrow.initialize(&gov_id, &tokens, &fee_collector, &300);
+                let mut approved = soroban_sdk::Vec::new(&env);
+                approved.push_back(escrow_id.clone());
+                gov.set_approved_targets(&admin, &approved);
 
                 // Propose
                 let function_name = Symbol::new(&env, "set_fee_config");

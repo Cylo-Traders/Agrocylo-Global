@@ -16,6 +16,7 @@ import { broadcastTo } from '../services/wsServer.js';
 import rateLimit from 'express-rate-limit';
 import { config } from '../config/index.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
+import { requireRole, type RoleRequest } from '../middleware/requireRole.js';
 
 const router = Router();
 
@@ -60,6 +61,10 @@ const ReportMessageSchema = z.object({
   reason: z.string().min(1).max(1000),
 });
 
+const ReviewMessageReportSchema = z.object({
+  outcome: z.enum(['DISMISSED', 'ACTION_TAKEN', 'ESCALATED']),
+});
+
 // Issue #1557: body for POST /conversations/:id/read. `messageId` is
 // optional so a client can simply mark "caught up to now" without
 // knowing the latest message id; when provided it must be a message
@@ -97,6 +102,11 @@ const ConversationListResponseSchema = z.array(
   ConversationResponseSchema.extend({
     lastMessage: MessageResponseSchema.nullable(),
     isArchived: z.boolean(),
+    // Issue #1594: messages from the other participant that the
+    // *authenticated* participant has not read yet, derived from that
+    // participant's own ConversationReadState (#1557). Each side of a
+    // conversation therefore gets an independent count.
+    unreadCount: z.number().int().nonnegative(),
   }),
 );
 
@@ -168,6 +178,24 @@ async function checkParticipant(
   return null;
 }
 
+// Issue #1594: unread messages for one participant — live messages sent by
+// the other side after this participant's own last read (all of them when
+// the participant has never marked the conversation read).
+async function countUnreadMessages(
+  conversationId: string,
+  walletAddress: string,
+  lastReadAt: Date | undefined,
+): Promise<number> {
+  return prisma.message.count({
+    where: {
+      conversationId,
+      deletedAt: null,
+      NOT: { senderAddress: { equals: walletAddress, mode: 'insensitive' } },
+      ...(lastReadAt ? { createdAt: { gt: lastReadAt } } : {}),
+    },
+  });
+}
+
 // Helper: check if wallet can access (create a conversation for) a campaign
 async function canAccessCampaignConversation(
   campaignId: string,
@@ -214,21 +242,45 @@ router.get(
           orderBy: { createdAt: 'desc' },
           take: 1,
         },
+        readStates: {
+          where: { participantAddress: walletAddress.toLowerCase() },
+          take: 1,
+        },
       },
       orderBy: { updatedAt: 'desc' },
     });
+
+    const unreadCounts = await Promise.all(
+      conversations.map(({ id, readStates }) =>
+        countUnreadMessages(id, walletAddress, readStates[0]?.lastReadAt),
+      ),
+    );
 
     jsonValidated(
       res,
       ConversationListResponseSchema,
       200,
       conversations
-        .filter(({ archives, messages }) =>
-          !archives[0] || (!!messages[0] && messages[0].createdAt > archives[0].archivedAt))
-        .map(({ messages, archives, ...conversation }) => ({
-        ...conversation,
-        lastMessage: messages[0] ?? null,
-      })),
+        .map((row, index) => {
+          const { messages, readStates, archives, ...conversation } = row;
+          void readStates;
+          return {
+            conversation,
+            archive: archives[0],
+            lastMessage: messages[0] ?? null,
+            unreadCount: unreadCounts[index] ?? 0,
+          };
+        })
+        .filter(
+          ({ archive, lastMessage }) =>
+            !archive ||
+            (!!lastMessage && lastMessage.createdAt > archive.archivedAt),
+        )
+        .map(({ conversation, lastMessage, unreadCount }) => ({
+          ...conversation,
+          lastMessage,
+          unreadCount,
+        })),
     );
   }),
 );
@@ -493,26 +545,88 @@ router.get(
   requireWallet,
   validateParams(ConversationIdParamSchema),
   validateQuery(MessageSearchSchema),
-  validateResponse(z.array(MessageResponseSchema)),
+  validateResponse(MessageListResponseSchema),
   asyncHandler(async (req: WalletRequest, res: Response) => {
     const { id } = req.params;
     const { q } = req.query as unknown as z.infer<typeof MessageSearchSchema>;
+    const { cursor, limit = 20 } = req.query as unknown as {
+      cursor?: string;
+      limit?: number;
+    };
     const participantCheck = await checkParticipant(id, req.walletAddress!);
     if (!participantCheck) {
       problemDetail(res, req, 403, 'Forbidden', 'You do not have access to this conversation');
       return;
     }
 
-    const messages = await prisma.message.findMany({
-      where: {
-        conversationId: id,
-        deletedAt: null,
-        content: { contains: q, mode: 'insensitive' },
-      },
-      orderBy: { createdAt: 'asc' },
-      take: 100,
+    const orderBy = { createdAt: 'asc' as const };
+
+    let skip = 0;
+    let cursorWhere: Prisma.MessageWhereInput | undefined;
+    if (cursor) {
+      const cursorMessage = await prisma.message.findUnique({
+        where: { id: cursor },
+      });
+      if (cursorMessage && cursorMessage.conversationId !== id) {
+        problemDetail(
+          res,
+          req,
+          400,
+          'Invalid Cursor',
+          'This pagination cursor was not issued for this conversation',
+        );
+        return;
+      }
+      if (cursorMessage) {
+        skip = 1;
+        cursorWhere = {
+          createdAt: {
+            lt: cursorMessage.createdAt,
+          },
+        };
+      }
+    }
+
+    const [messages, totalCount] = await prisma.$transaction([
+      prisma.message.findMany({
+        where: {
+          ...(cursorWhere
+            ? {
+                OR: [
+                  { content: { contains: q, mode: 'insensitive' } },
+                  { createdAt: { lt: cursorMessage.createdAt } },
+                ],
+              }
+            : {
+                content: { contains: q, mode: 'insensitive' },
+              }),
+          conversationId: id,
+          deletedAt: null,
+        },
+        orderBy,
+        skip,
+        take: limit + 1,
+      }),
+      prisma.message.count({
+        where: {
+          conversationId: id,
+          deletedAt: null,
+          content: { contains: q, mode: 'insensitive' },
+        },
+      }),
+    ]);
+
+    let nextCursor: string | undefined;
+    if (messages.length > limit) {
+      nextCursor = messages[limit].id;
+      messages.pop();
+    }
+
+    jsonValidated(res, MessageListResponseSchema, 200, {
+      messages,
+      nextCursor,
+      totalCount,
     });
-    jsonValidated(res, z.array(MessageResponseSchema), 200, messages);
   }),
 );
 
@@ -983,6 +1097,72 @@ router.post(
     });
 
     jsonValidated(res, MessageReportResponseSchema, 201, report);
+  }),
+);
+
+// Administrative report review workflow. requireWallet supplies the verified
+// session wallet and requireRole prevents reporters from reading/modifying
+// moderation data even if they know report ids.
+router.get(
+  '/admin/message-reports',
+  requireWallet,
+  requireRole('ADMIN'),
+  asyncHandler(async (_req: RoleRequest, res: Response) => {
+    const reports = await prisma.messageReport.findMany({
+      orderBy: { createdAt: 'desc' },
+      include: { message: { select: { id: true, conversationId: true, content: true, senderAddress: true, createdAt: true } } },
+    });
+    res.status(200).json(reports);
+  }),
+);
+
+router.get(
+  '/admin/message-reports/:id',
+  requireWallet,
+  requireRole('ADMIN'),
+  asyncHandler(async (req: RoleRequest, res: Response) => {
+    const report = await prisma.messageReport.findUnique({
+      where: { id: req.params.id },
+      include: { message: { select: { id: true, conversationId: true, content: true, senderAddress: true, createdAt: true } } },
+    });
+    if (!report) {
+      problemDetail(res, req, 404, 'Report Not Found', 'No message report with this id');
+      return;
+    }
+    res.status(200).json(report);
+  }),
+);
+
+router.patch(
+  '/admin/message-reports/:id/review',
+  requireWallet,
+  requireRole('ADMIN'),
+  validateBody(ReviewMessageReportSchema),
+  asyncHandler(async (req: RoleRequest, res: Response) => {
+    const report = await prisma.messageReport.findUnique({
+      where: { id: req.params.id },
+    });
+    if (!report) {
+      problemDetail(res, req, 404, 'Report Not Found', 'No message report with this id');
+      return;
+    }
+    const outcome = (req.body as z.infer<typeof ReviewMessageReportSchema>).outcome;
+    const reviewedAt = new Date();
+    const reviewedBy = req.walletAddress!;
+    const updated = await prisma.messageReport.update({
+      where: { id: req.params.id },
+      data: { status: outcome, reviewOutcome: outcome, reviewedBy, reviewedAt },
+    });
+    await prisma.adminAuditLog.create({
+      data: {
+        actorAddress: reviewedBy,
+        action: 'message_report_reviewed',
+        resourceType: 'message_report',
+        resourceId: report.id,
+        details: { outcome },
+      },
+    });
+    res.status(200).json(updated);
   }),
 );
 

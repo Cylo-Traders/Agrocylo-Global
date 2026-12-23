@@ -21,7 +21,7 @@ vi.mock('../config/database.js', () => ({
   },
 }));
 
-import { getDemandData } from './marketService.js';
+import { getBuyerIntentsPage, getDemandData, getTrend } from './marketService.js';
 
 describe('marketService.getDemandData (#1512)', () => {
   beforeEach(() => {
@@ -184,5 +184,66 @@ describe('marketService.getDemandData (#1512)', () => {
       totals_by_unit: [],
       has_mixed_units: false,
     });
+  });
+});
+
+describe('unit-aware intents, trend and heat map (#1610)', () => {
+  const demand = (id: string, cropName: string, quantityWanted: string, unit: string | null) => ({
+    id,
+    buyerWallet: 'w1',
+    cropName,
+    quantityWanted,
+    unit,
+    maxPricePerUnit: null,
+    currency: null,
+    region: 'Kano',
+    notes: null,
+    neededBy: null,
+    createdAt: new Date(),
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockLocationFindMany.mockResolvedValue([{ walletAddress: 'w1', lat: 1, lng: 2, is_public: true }]);
+    mockProfileFindMany.mockResolvedValue([]);
+    mockProductFindMany.mockResolvedValue([{ name: 'maize', category: 'Grains' }]);
+    mockBuyerDemandFindMany.mockResolvedValue([
+      demand('d1', 'Maize', '10', ' KG '),
+      demand('d2', 'Yam', '500', 'tonne'),
+      demand('d3', 'Maize', '7', null),
+    ]);
+  });
+
+  it('returns the derived category and the real unit on buyer intents', async () => {
+    const { items } = await getBuyerIntentsPage();
+    expect(items.map((i) => [i.category, i.unit])).toEqual([
+      ['Grains', 'kg'],
+      [null, 'tonne'],
+      ['Grains', 'unknown'],
+    ]);
+  });
+
+  it('keeps unlisted units separate, with unknown last', async () => {
+    const { volume } = await getDemandData();
+    expect(volume.totals_by_unit.map((u) => u.unit)).toEqual(['kg', 'tonne', 'unknown']);
+  });
+
+  it('weights the heat map by request count when units are mixed', async () => {
+    mockBuyerDemandFindMany.mockResolvedValue([
+      demand('d1', 'Maize', '1', 'kg'),
+      demand('d2', 'Yam', '500', 'tonne'),
+      { ...demand('d3', 'Maize', '9', 'kg'), region: 'Lagos' },
+      { ...demand('d4', 'Maize', '9', 'kg'), region: 'Lagos' },
+    ]);
+    const { heatMap } = await getDemandData();
+    expect(heatMap.map((h) => [h.label, h.intensity])).toEqual([
+      ['Kano', 1],
+      ['Lagos', 1],
+    ]);
+  });
+
+  it('builds the trend from one unit only', async () => {
+    const trend = await getTrend(7);
+    expect(trend.at(-1)?.volume).toBe(10);
   });
 });

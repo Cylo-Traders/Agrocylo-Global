@@ -111,11 +111,11 @@ describe('/market/* (#1134)', () => {
     const secondBatch = Array.from({ length: 250 }, (_, i) =>
       row({ id: `batch2-${i}`, buyerWallet: 'gb1', quantityWanted: '4' })
     );
-    vi.mocked(prisma.buyerDemand.findMany).mockImplementation(async ({ skip = 0, take = 50 }: any) => {
+    vi.mocked(prisma.buyerDemand.findMany).mockImplementation((async ({ skip = 0, take = 50 }: any) => {
       if (skip === 0 && take === 1000) return firstBatch as any;
       if (skip === 1000 && take === 1000) return secondBatch as any;
       return firstBatch.slice(skip, skip + take) as any;
-    });
+    }) as never);
     vi.mocked(prisma.buyerDemand.count).mockResolvedValue(1250);
 
     const res = await request(app).get('/market/demand');

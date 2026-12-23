@@ -493,10 +493,15 @@ model MessageReport {
   reporterAddress String
   reason          String   @db.VarChar(1000)
   createdAt       DateTime @default(now())
+  status          String   @default("PENDING")
+  reviewOutcome   String?
+  reviewedBy      String?
+  reviewedAt      DateTime?
 
   message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
 
   @@index([messageId])
+  @@index([status])
   @@map("message_reports")
 }
 
