@@ -19,6 +19,10 @@ export interface ForecastDashboardData {
   crop: string;
   priceIndex: PriceIndexPoint[];
   yieldEstimates: YieldEstimatePoint[];
+  /** Most recent valid observed price, including when only a single observation exists (#1659). */
+  latestObservedPrice: number | null;
+  /** Count of valid positive observed price records (#1659). */
+  observedPriceCount: number;
   sparse: boolean;
 }
 
@@ -111,15 +115,21 @@ export function buildPriceIndexSeries(
     forecast: null,
   }));
 
+  // Bridge the chart's forecast line from the last observed point (which keeps
+  // its observed `price`) while every future `Forecast N` point (`price: null`)
+  // carries a genuine extrapolated projection from `forecastVals` (#1656).
+  const lastObserved = series[series.length - 1];
+  if (lastObserved) {
+    lastObserved.forecast = lastObserved.price;
+  }
+
   for (let i = 0; i < forecastVals.length; i++) {
-    const last = series[series.length - 1];
     series.push({
       period: `Forecast ${i + 1}`,
       price: null as unknown as number,
       movingAvg: null,
-      forecast: i === 0 ? (last?.price ?? forecastVals[i]!) : forecastVals[i]!,
+      forecast: forecastVals[i]!,
     });
-    if (i === 0 && last) last.forecast = last.price;
   }
   return series.map((p) => ({
     ...p,
@@ -155,9 +165,23 @@ export function buildForecastDashboard(input: {
   const crop = input.crop?.trim() || "Crop";
   const priceObservations = input.priceObservations ?? [];
   const yieldObservations = input.yieldObservations ?? [];
+  const validObservedPrices = priceObservations.filter(
+    (o) => Number.isFinite(o.price) && o.price > 0,
+  );
+  const observedPriceCount = validObservedPrices.length;
+  const latestObservedPrice =
+    observedPriceCount > 0 ? validObservedPrices[observedPriceCount - 1]!.price : null;
   const priceIndex = buildPriceIndexSeries(priceObservations);
   const yieldEstimates = buildYieldEstimates(crop, yieldObservations);
-  const sparse = priceIndex.length === 0 && yieldEstimates.length === 0;
+  const sparse = observedPriceCount === 0 && yieldEstimates.length === 0;
 
-  return { region, crop, priceIndex, yieldEstimates, sparse };
+  return {
+    region,
+    crop,
+    priceIndex,
+    yieldEstimates,
+    latestObservedPrice,
+    observedPriceCount,
+    sparse,
+  };
 }
