@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import Wrapper from "@/components/shared/wrapper";
 import { Button } from "@/components/ui/button";
 import { Calendar, Sprout, Bell, BarChart2, Plus } from "lucide-react";
@@ -21,6 +21,21 @@ interface CropPlan {
   reminderDaysBefore: number;
   reminderSent: boolean;
 }
+
+/** The private plan list, tagged with the wallet it was loaded for (#1651). */
+interface PlansState {
+  wallet: string | null;
+  plans: CropPlan[];
+  loading: boolean;
+  error: string;
+}
+
+const EMPTY_PLANS_STATE: PlansState = {
+  wallet: null,
+  plans: [],
+  loading: false,
+  error: "",
+};
 
 interface AggregateSummary {
   cropName: string;
@@ -53,10 +68,13 @@ export default function CropPlansPage() {
   const isFarmer = profile?.role === "farmer" || profile?.role === "admin";
   const canManagePlans = authenticated && !!address && profileLoaded && isFarmer;
 
-  const [plans, setPlans] = useState<CropPlan[]>([]);
+  // Wallet whose private plans may be shown; null while signed out or while
+  // the role of a newly connected wallet is still being verified.
+  const plansWallet = canManagePlans ? address : null;
+
+  const [plansState, setPlansState] = useState<PlansState>(EMPTY_PLANS_STATE);
+  const [plansRefreshKey, setPlansRefreshKey] = useState(0);
   const [aggregates, setAggregates] = useState<AggregateSummary[]>([]);
-  const [plansLoading, setPlansLoading] = useState(false);
-  const [plansError, setPlansError] = useState("");
   const [aggregatesError, setAggregatesError] = useState("");
   const [loading, setLoading] = useState(false);
   const [activeTab, setActiveTab] = useState<"my-plans" | "aggregate">("my-plans");
@@ -73,25 +91,18 @@ export default function CropPlansPage() {
   const [formError, setFormError] = useState("");
   const [formSuccess, setFormSuccess] = useState("");
 
-  const fetchPlans = useCallback(async () => {
-    if (!canManagePlans) {
-      setPlans([]);
-      setPlansError("");
-      setPlansLoading(false);
-      return;
-    }
-    setPlansLoading(true);
-    setPlansError("");
-    try {
-      const data = await apiRequest<CropPlan[]>("/crop-plans");
-      setPlans(Array.isArray(data) ? data : []);
-    } catch (err) {
-      setPlans([]);
-      setPlansError(cropPlanErrorMessage(err, "Failed to load your crop plans."));
-    } finally {
-      setPlansLoading(false);
-    }
-  }, [canManagePlans]);
+  // Bumped whenever the connected address changes, so a create request started
+  // by a previous wallet cannot touch the current wallet's form.
+  const formIdentityRef = useRef(0);
+
+  // State loaded for another wallet is never rendered, including in the render
+  // between an address change and the effect below.
+  const plansAreCurrent = plansState.wallet === plansWallet;
+  const plans = plansAreCurrent ? plansState.plans : [];
+  const plansLoading = !plansAreCurrent || plansState.loading;
+  const plansError = plansAreCurrent ? plansState.error : "";
+
+  const refreshPlans = useCallback(() => setPlansRefreshKey((key) => key + 1), []);
 
   const fetchAggregates = useCallback(async () => {
     setAggregatesError("");
@@ -105,8 +116,55 @@ export default function CropPlansPage() {
   }, []);
 
   useEffect(() => {
-    void fetchPlans();
-  }, [fetchPlans]);
+    if (!plansWallet) {
+      setPlansState(EMPTY_PLANS_STATE);
+      return;
+    }
+
+    const controller = new AbortController();
+    setPlansState({ wallet: plansWallet, plans: [], loading: true, error: "" });
+
+    void (async () => {
+      try {
+        const data = await apiRequest<CropPlan[]>("/crop-plans", {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        // The API scopes the list by session token, which another tab can
+        // replace; only keep records that belong to the active wallet.
+        const owned = (Array.isArray(data) ? data : []).filter(
+          (plan) => plan.farmerWallet.toLowerCase() === plansWallet.toLowerCase(),
+        );
+        setPlansState({ wallet: plansWallet, plans: owned, loading: false, error: "" });
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setPlansState({
+          wallet: plansWallet,
+          plans: [],
+          loading: false,
+          error: cropPlanErrorMessage(err, "Failed to load your crop plans."),
+        });
+      }
+    })();
+
+    return () => controller.abort();
+  }, [plansWallet, plansRefreshKey]);
+
+  // An unsaved draft and its messages belong to the wallet that entered them.
+  useEffect(() => {
+    formIdentityRef.current += 1;
+    setCropName("");
+    setPlantedDate("");
+    setExpectedHarvestStart("");
+    setExpectedHarvestEnd("");
+    setExpectedVolume("");
+    setUnit("kg");
+    setRegion("West");
+    setReminderDaysBefore("7");
+    setFormError("");
+    setFormSuccess("");
+    setLoading(false);
+  }, [address]);
 
   useEffect(() => {
     void fetchAggregates();
@@ -141,6 +199,9 @@ export default function CropPlansPage() {
       return;
     }
 
+    const formIdentity = formIdentityRef.current;
+    const isCurrentForm = () => formIdentity === formIdentityRef.current;
+
     setLoading(true);
     try {
       await apiRequest<CropPlan>("/crop-plans", {
@@ -157,17 +218,20 @@ export default function CropPlansPage() {
         },
       });
 
+      if (!isCurrentForm()) return;
       setFormSuccess("Crop plan successfully created!");
       setCropName("");
       setPlantedDate("");
       setExpectedHarvestStart("");
       setExpectedHarvestEnd("");
       setExpectedVolume("");
-      await Promise.all([fetchPlans(), fetchAggregates()]);
+      refreshPlans();
+      await fetchAggregates();
     } catch (err) {
+      if (!isCurrentForm()) return;
       setFormError(cropPlanErrorMessage(err, "Failed to create crop plan."));
     } finally {
-      setLoading(false);
+      if (isCurrentForm()) setLoading(false);
     }
   };
 
@@ -364,7 +428,7 @@ export default function CropPlansPage() {
                       variant="outline"
                       size="sm"
                       className="mt-3"
-                      onClick={() => void fetchPlans()}
+                      onClick={refreshPlans}
                     >
                       Retry
                     </Button>
